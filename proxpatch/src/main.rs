@@ -64,7 +64,29 @@ fn main() {
         if cli.patch_now {
             std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
-        info!("Sleeping for {} seconds until the next cycle", config.sleep_wait_time);
+        info!("Sleeping for {} until the next cycle", format_hours(config.sleep_wait_time));
         thread::sleep(Duration::from_secs(config.sleep_wait_time));
+    }
+}
+
+/// Formats seconds as hours, e.g. "12 hours" or "1.5 hours".
+fn format_hours(secs: u64) -> String {
+    let hours = secs as f64 / 3600.0;
+    let hours = format!("{hours:.2}");
+    let hours = hours.trim_end_matches('0').trim_end_matches('.');
+    let unit = if hours == "1" { "hour" } else { "hours" };
+    format!("{hours} {unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_hours;
+
+    #[test]
+    fn formats_hours() {
+        assert_eq!(format_hours(43200), "12 hours");
+        assert_eq!(format_hours(3600), "1 hour");
+        assert_eq!(format_hours(5400), "1.5 hours");
+        assert_eq!(format_hours(600), "0.17 hours");
     }
 }
