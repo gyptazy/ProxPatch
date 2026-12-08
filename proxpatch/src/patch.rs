@@ -23,8 +23,7 @@ pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
     }
 
     let mut nodes = healthy_cluster_nodes()?;
-    // Patch the node we are running on last: its reboot terminates this process.
-    nodes.sort_by_key(|n| n.local);
+    order_nodes(&mut nodes, local_hostname().as_deref())?;
 
     for node in &mut nodes {
         node.version = Some(
@@ -54,6 +53,28 @@ pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
         patch_node(node, config, dry_run).with_context(|| format!("node {}", node.name))?;
     }
     Ok(())
+}
+
+/// Moves the node proxpatch runs on to the end: its reboot terminates this process.
+/// The node is identified by the `local` flag of `/cluster/status`, falling back
+/// to the hostname. Refuses to continue if it cannot be identified.
+fn order_nodes(nodes: &mut Vec<Node>, hostname: Option<&str>) -> Result<()> {
+    let pos = nodes
+        .iter()
+        .position(|n| n.local)
+        .or_else(|| hostname.and_then(|h| nodes.iter().position(|n| n.name == h)))
+        .context("cannot identify the local node in the cluster, refusing to patch")?;
+    let mut local = nodes.remove(pos);
+    local.local = true;
+    nodes.push(local);
+    Ok(())
+}
+
+/// Short hostname of this machine, which equals the PVE node name.
+fn local_hostname() -> Option<String> {
+    let name = std::fs::read_to_string("/etc/hostname").ok()?;
+    let name = name.trim().split('.').next()?.to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Fails unless every node runs at least `MIN_PVE_VERSION`.
@@ -258,4 +279,45 @@ where
         bail!("{what} on {node} did not succeed within {}s", MAINTENANCE_RETRY_TIMEOUT.as_secs());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, local: bool) -> Node {
+        Node {
+            name: name.into(),
+            ip: None,
+            online: true,
+            local,
+            version: None,
+            reboot_required: false,
+        }
+    }
+
+    fn names(nodes: &[Node]) -> Vec<&str> {
+        nodes.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    #[test]
+    fn local_node_goes_last() {
+        let mut nodes = vec![node("pve1", false), node("pve2", true), node("pve3", false)];
+        order_nodes(&mut nodes, None).unwrap();
+        assert_eq!(names(&nodes), ["pve1", "pve3", "pve2"]);
+    }
+
+    #[test]
+    fn falls_back_to_hostname() {
+        let mut nodes = vec![node("pve1", false), node("pve2", false), node("pve3", false)];
+        order_nodes(&mut nodes, Some("pve1")).unwrap();
+        assert_eq!(names(&nodes), ["pve2", "pve3", "pve1"]);
+        assert!(nodes[2].local);
+    }
+
+    #[test]
+    fn refuses_unknown_local_node() {
+        let mut nodes = vec![node("pve1", false), node("pve2", false)];
+        assert!(order_nodes(&mut nodes, Some("other")).is_err());
+    }
 }
