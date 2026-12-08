@@ -99,6 +99,7 @@ fn patch_node(node: &mut Node, config: &Config, dry_run: bool) -> Result<()> {
     info!("[{name}] Enabling maintenance mode");
     state::save(&name)?;
     pve::set_maintenance(&name, true)?;
+    set_osds(&name, false)?;
 
     let migration_timeout = Duration::from_secs(config.migration_wait_time);
     if !wait_evacuated(&name, migration_timeout)? {
@@ -173,20 +174,42 @@ fn wait_node_online(node: &str, online: bool, timeout: Duration) -> Result<bool>
     })
 }
 
-/// Disables maintenance mode, retrying while the node's API services start up.
+/// Disables maintenance mode and marks the node's Ceph OSDs `in` again,
+/// retrying while the node's services start up.
 fn disable_maintenance(node: &str) -> Result<()> {
-    let done = pve::wait_until(MAINTENANCE_RETRY_TIMEOUT, POLL_INTERVAL, || {
-        match pve::set_maintenance(node, false) {
-            Ok(()) => Ok(true),
-            Err(err) => {
-                warn!("[{node}] Disabling maintenance mode failed, retrying: {err:#}");
-                Ok(false)
-            }
+    retry(node, "Disabling maintenance mode", || pve::set_maintenance(node, false))?;
+    info!("[{node}] Maintenance mode disabled");
+    retry(node, "Marking Ceph OSDs in", || set_osds(node, true))
+}
+
+/// Marks all Ceph OSDs of `node` `in` or `out`. Does nothing without Ceph.
+fn set_osds(node: &str, mark_in: bool) -> Result<()> {
+    let action = if mark_in { "in" } else { "out" };
+    let Some(osds) = pve::ceph_osds(node)? else {
+        info!("[{node}] Ceph is not installed, skipping OSD handling");
+        return Ok(());
+    };
+    for id in osds {
+        info!("[{node}] Marking Ceph OSD {id} {action}");
+        pve::ceph_osd_set(node, id, mark_in)?;
+    }
+    Ok(())
+}
+
+/// Runs `op` until it succeeds or `MAINTENANCE_RETRY_TIMEOUT` expires.
+fn retry<F>(node: &str, what: &str, mut op: F) -> Result<()>
+where
+    F: FnMut() -> Result<()>,
+{
+    let done = pve::wait_until(MAINTENANCE_RETRY_TIMEOUT, POLL_INTERVAL, || match op() {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            warn!("[{node}] {what} failed, retrying: {err:#}");
+            Ok(false)
         }
     })?;
     if !done {
-        bail!("could not disable maintenance mode on {node}");
+        bail!("{what} on {node} did not succeed within {}s", MAINTENANCE_RETRY_TIMEOUT.as_secs());
     }
-    info!("[{node}] Maintenance mode disabled");
     Ok(())
 }

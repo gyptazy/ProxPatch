@@ -157,6 +157,42 @@ pub fn set_maintenance(node: &str, enable: bool) -> Result<()> {
     Ok(())
 }
 
+/// Returns the ids of all OSDs located on `node`, or `None` if Ceph is not installed.
+pub fn ceph_osds(node: &str) -> Result<Option<Vec<u64>>> {
+    let tree = match pvesh("get", &format!("/nodes/{node}/ceph/osd"), &[]) {
+        Ok(tree) => tree,
+        Err(err) if format!("{err:#}").contains("binary not installed") => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut ids = Vec::new();
+    collect_host_osds(&tree["root"], node, false, &mut ids);
+    Ok(Some(ids))
+}
+
+/// Walks the CRUSH tree and collects the OSDs below the host bucket named `node`.
+fn collect_host_osds(item: &Value, node: &str, in_host: bool, ids: &mut Vec<u64>) {
+    let kind = item.get("type").and_then(Value::as_str);
+    let in_host = in_host
+        || (kind == Some("host") && item.get("name").and_then(Value::as_str) == Some(node));
+    if in_host && kind == Some("osd") {
+        if let Some(id) = item.get("id").and_then(Value::as_u64) {
+            ids.push(id);
+        }
+    }
+    if let Some(children) = item.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_host_osds(child, node, in_host, ids);
+        }
+    }
+}
+
+/// Marks an OSD as `in` or `out` of the cluster.
+pub fn ceph_osd_set(node: &str, id: u64, mark_in: bool) -> Result<()> {
+    let action = if mark_in { "in" } else { "out" };
+    pvesh("create", &format!("/nodes/{node}/ceph/osd/{id}/{action}"), &[])?;
+    Ok(())
+}
+
 pub fn reboot(node: &str) -> Result<()> {
     pvesh("create", &format!("/nodes/{node}/status"), &[("command", "reboot")])?;
     Ok(())
@@ -227,6 +263,25 @@ mod tests {
         );
         let plain = Value::String("UPID:pve03:1:2:3:aptupdate::root@pam:".into());
         assert_eq!(extract_upid(&plain).as_deref(), Some("UPID:pve03:1:2:3:aptupdate::root@pam:"));
+    }
+
+    #[test]
+    fn collects_osds_of_host() {
+        let tree = json!({"root": {"children": [{
+            "type": "root", "name": "default", "id": -1,
+            "children": [
+                {"type": "host", "name": "pve1", "id": -3, "children": [
+                    {"type": "osd", "name": "osd.0", "id": 0},
+                    {"type": "osd", "name": "osd.2", "id": 2}
+                ]},
+                {"type": "host", "name": "pve2", "id": -5, "children": [
+                    {"type": "osd", "name": "osd.1", "id": 1}
+                ]}
+            ]
+        }]}});
+        let mut ids = Vec::new();
+        collect_host_osds(&tree["root"], "pve1", false, &mut ids);
+        assert_eq!(ids, vec![0, 2]);
     }
 
     #[test]
