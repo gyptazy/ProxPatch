@@ -15,6 +15,7 @@ pub struct Node {
     pub ip: Option<String>,
     pub online: bool,
     pub local: bool,
+    pub version: Option<String>,
     pub reboot_required: bool,
 }
 
@@ -100,12 +101,31 @@ fn parse_cluster_status(entries: &[Value]) -> ClusterStatus {
                 ip: str_field(entry, "ip"),
                 online: flag(&entry["online"]),
                 local: flag(&entry["local"]),
+                version: None,
                 reboot_required: false,
             }),
             _ => {}
         }
     }
     ClusterStatus { quorate, nodes }
+}
+
+/// Returns the Proxmox VE version of `node`, e.g. "9.3.1".
+pub fn node_version(node: &str) -> Result<String> {
+    let info = pvesh("get", &format!("/nodes/{node}/version"), &[])?;
+    str_field(&info, "version").context("version response has no 'version' field")
+}
+
+/// Parses "major.minor.patch" (trailing suffixes such as "~beta" are ignored).
+pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(|part| {
+        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    });
+    let major = parts.next()??;
+    let minor = parts.next().flatten().unwrap_or(0);
+    let patch = parts.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
 }
 
 /// Refreshes the package index on `node` and waits for the task to finish.
@@ -282,6 +302,15 @@ mod tests {
         let mut ids = Vec::new();
         collect_host_osds(&tree["root"], "pve1", false, &mut ids);
         assert_eq!(ids, vec![0, 2]);
+    }
+
+    #[test]
+    fn parses_versions() {
+        assert_eq!(parse_version("9.3.1"), Some((9, 3, 1)));
+        assert_eq!(parse_version("9.3"), Some((9, 3, 0)));
+        assert_eq!(parse_version("10.0.2~beta1"), Some((10, 0, 2)));
+        assert_eq!(parse_version("garbage"), None);
+        assert!(parse_version("9.2.9").unwrap() < (9, 3, 1));
     }
 
     #[test]

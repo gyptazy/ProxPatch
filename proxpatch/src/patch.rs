@@ -15,6 +15,7 @@ const NODE_OFFLINE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const NODE_ONLINE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const MAINTENANCE_RETRY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const MIN_PVE_VERSION: (u64, u64, u64) = (9, 3, 1);
 
 pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
     if !dry_run {
@@ -24,6 +25,24 @@ pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
     let mut nodes = healthy_cluster_nodes()?;
     // Patch the node we are running on last: its reboot terminates this process.
     nodes.sort_by_key(|n| n.local);
+
+    for node in &mut nodes {
+        node.version = Some(
+            pve::node_version(&node.name)
+                .with_context(|| format!("cannot get version of node {}", node.name))?,
+        );
+    }
+    check_versions(&nodes)?;
+    for node in &nodes {
+        info!(
+            "Node {}: ip={}, version={}, reboot_required={}",
+            node.name,
+            node.ip.as_deref().unwrap_or("-"),
+            node.version.as_deref().unwrap_or("-"),
+            node.reboot_required
+        );
+    }
+
     info!(
         "Starting patch cycle for nodes: {}",
         nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ")
@@ -35,6 +54,29 @@ pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
         patch_node(node, config, dry_run).with_context(|| format!("node {}", node.name))?;
     }
     Ok(())
+}
+
+/// Fails unless every node runs at least `MIN_PVE_VERSION`.
+fn check_versions(nodes: &[Node]) -> Result<()> {
+    let outdated: Vec<String> = nodes
+        .iter()
+        .filter_map(|n| {
+            let version = n.version.as_deref().unwrap_or("unknown");
+            match pve::parse_version(version) {
+                Some(v) if v >= MIN_PVE_VERSION => None,
+                _ => Some(format!("{} ({version})", n.name)),
+            }
+        })
+        .collect();
+    if outdated.is_empty() {
+        return Ok(());
+    }
+    let (major, minor, patch) = MIN_PVE_VERSION;
+    error!(
+        "proxpatch requires at least Proxmox VE {major}.{minor} ({major}.{minor}.{patch}) on all nodes; outdated: {}",
+        outdated.join(", ")
+    );
+    bail!("unsupported Proxmox VE version on: {}", outdated.join(", "));
 }
 
 /// Disables maintenance mode on a node a previous run left in maintenance,
