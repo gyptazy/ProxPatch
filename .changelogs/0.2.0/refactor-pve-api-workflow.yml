@@ -5,6 +5,9 @@ added:
   - Add reboot detection for kernel/glibc updates and kernel mismatches (@gyptazy).
   - Add migrating non-HA guests back after the reboot (@gyptazy).
 changed:
+  - Requires Proxmox VE 9.3 or later
+  - Switched to Proxmox API maintenance mode
+  - Balances only HA workloads anymore!
   - Use the local Proxmox API (pvesh) for all cluster operations; SSH is only used for dist-upgrade and reboot checks (@gyptazy).
   - Process nodes one after another (update, evacuate, reboot) with the local node last (@gyptazy).
   - Wait for the node to be fully evacuated (HA and non-HA guests, migration tasks) before rebooting (@gyptazy).

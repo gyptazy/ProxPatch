@@ -8,7 +8,7 @@ Rules-Requires-Root: no
 
 Package: proxpatch
 Architecture: amd64
-Depends: ${misc:Depends}, pve-manager (>= 9.3.1), openssh-client
+Depends: ${misc:Depends}, pve-manager (>= 9.3.1), openssh-client, jq
 Description: An automated rolling patch manager for Proxmox clusters
  ProxPatch is a Rust based tool for Proxmox VE clusters that provides an
  automated rolling patch management. It is installed on a single node and
