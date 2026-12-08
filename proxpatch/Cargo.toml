@@ -1,7 +1,9 @@
 [package]
 name = "proxpatch"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
+authors = ["Florian Paul Azim Hoberg (@gyptazy) <gyptazy@gyptazy.com>"]
+homepage = "https://github.com/gyptazy/ProxPatch"
 description = "Rolling patch automation for Proxmox VE clusters"
 license = "GPL-3.0-or-later"
 
