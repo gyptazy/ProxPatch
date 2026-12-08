@@ -15,6 +15,8 @@ pub struct Config {
     pub sleep_wait_time: u64,
     /// Seconds to wait for HA guests to be migrated away after enabling maintenance mode.
     pub migration_wait_time: u64,
+    /// Mark the Ceph OSDs of a node out/in during its maintenance.
+    pub ceph_support: bool,
 }
 
 impl Default for Config {
@@ -22,6 +24,7 @@ impl Default for Config {
         Self {
             sleep_wait_time: 12 * 60 * 60,
             migration_wait_time: 60 * 60,
+            ceph_support: true,
         }
     }
 }
@@ -51,5 +54,12 @@ mod tests {
         let config: Config = serde_yaml::from_str("sleep_wait_time: 60\n").unwrap();
         assert_eq!(config.sleep_wait_time, 60);
         assert_eq!(config.migration_wait_time, 3600);
+        assert!(config.ceph_support);
+    }
+
+    #[test]
+    fn ceph_support_can_be_disabled() {
+        let config: Config = serde_yaml::from_str("ceph_support: False\n").unwrap();
+        assert!(!config.ceph_support);
     }
 }

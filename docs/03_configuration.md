@@ -6,86 +6,30 @@ ProxPatch is designed to work out of the box with minimal setup. In most environ
 
 By default, ProxPatch uses what already exists in a standard Proxmox cluster setup:
 
-- The local `pvesh` binary for all API calls (cluster discovery, package lists, maintenance mode, migrations, reboots). No API tokens are required.
-- The cluster's existing SSH keys and trust relationships to connect to other nodes as **`root`**. SSH is only used to run `apt-get dist-upgrade` and to check whether a reboot is required.
+- The local `pvesh` binary for all API calls (cluster discovery, versions, package lists, maintenance mode, Ceph OSDs, reboots). No API tokens are required.
+- The cluster's existing SSH keys and trust relationships to connect to other nodes as **`root`**. SSH is only used to run `apt-get -y dist-upgrade`. Host key checking is disabled for these connections.
 
-If your cluster was created normally, you can run ProxPatch immediately after installing it.
+If your cluster was created normally and all nodes run Proxmox VE 9.3 or newer, you can run ProxPatch immediately after installing it.
 
 ## Config File
-ProxPatch reads `/etc/proxpatch/proxpatch.yaml` if it exists. A different file can be passed with `-c`. The file is re-read at the start of every patch cycle, so changes apply without a restart.
+ProxPatch reads `/etc/proxpatch/proxpatch.yaml` if it exists. A different file can be passed with `-c`. The file is read once at startup, so restart the service after changing it. An example is installed to `/usr/share/doc/proxpatch/examples/proxpatch.yaml`.
 
-All keys are optional. Omitted keys use the defaults shown here:
+All keys are optional; times are given in seconds. Omitted keys use the defaults shown here:
 
 ```yaml /etc/proxpatch/proxpatch.yaml
-# SSH user for connections to the nodes. Non-root users need passwordless sudo.
-ssh_user: root
-# Do not stop/start ProxLB while nodes are rebooted.
-deactivate_proxlb: false
-# Nodes that are never patched, rebooted, or used as migration targets.
-excluded_nodes: []
-# Hours between two patch cycles.
-interval_hours: 6
-# Package name prefixes that require a reboot when they are upgraded.
-reboot_packages:
-  - proxmox-kernel-
-  - proxmox-default-kernel
-  - pve-kernel-
-  - linux-image-
-  - libc6
-  - libc-bin
-# Migrate non-HA guests back to their original node after the reboot.
-migrate_back: true
-# Allow restart-migration (short downtime) of running non-HA containers.
-# If disabled, nodes with running non-HA containers are not rebooted.
-container_restart_migration: false
-# Timeouts in seconds.
-evacuation_timeout_secs: 1800
-reboot_timeout_secs: 900
-ceph_timeout_secs: 1800
-# Progress file used to finish interrupted work (e.g. after ProxPatch rebooted its own node).
-state_file: /var/lib/proxpatch/state.json
+# How long to sleep before starting the next patch cycle (default: 12 hours).
+sleep_wait_time: 43200
+# How long to wait for HA guests to be migrated after enabling maintenance mode (default: 1 hour).
+migration_wait_time: 3600
+# Mark the Ceph OSDs of a node out/in while it is in maintenance (default: True).
+ceph_support: True
 ```
-
-Unknown keys are rejected, so a typo results in an error instead of being silently ignored.
-
-### SSH User
-If `ssh_user` is not `root`:
-* ProxPatch will SSH into other nodes using that user
-* Privileged commands are executed via `sudo`
-
-The user must:
-* Have passwordless sudo privileges for the commands below
-* Be able to SSH to all cluster nodes
-
-Example sudoers entry for a custom user named `proxpatch`:
-
-```
-# Allow proxpatch to run required patch commands without password
-User_Alias PROXPATCH = proxpatch
-
-Cmnd_Alias PROXPATCH_CMDS = \
-    /usr/bin/apt-get -y -o Dpkg\:\:Options\:\:\=--force-confdef -o Dpkg\:\:Options\:\:\=--force-confold dist-upgrade, \
-    /usr/bin/touch /var/run/reboot-required
-
-PROXPATCH ALL=(root) NOPASSWD:SETENV: PROXPATCH_CMDS
-```
-
-`SETENV` is required because the upgrade runs with `DEBIAN_FRONTEND=noninteractive`. API calls (`pvesh`) are executed locally by the ProxPatch service and do not need sudo on the remote nodes.
-
-### Excluded Nodes
-If `excluded_nodes` is defined:
-* ProxPatch will completely ignore those cluster nodes
-* Excluded nodes will not be patched, rebooted, or used as migration targets
-
-Excluded nodes still have to be online: ProxPatch only reboots a node when every cluster member is online.
 
 ### Guests That Are Not HA-Managed
-Maintenance mode only moves HA-managed guests. ProxPatch live-migrates running VMs that are not HA-managed itself, to the node with the most free memory. If they don't fit, the node is not rebooted.
-
-Containers cannot be live-migrated. Running non-HA containers prevent a reboot unless `container_restart_migration` is enabled, in which case they are restart-migrated (short downtime). Adding them to HA is the recommended alternative.
+Maintenance mode only moves HA-managed guests. ProxPatch does not migrate other guests; running non-HA guests are listed as a warning before the reboot and are affected by it. Add guests that must keep running to HA.
 
 ### Ceph
-If `/etc/pve/ceph.conf` exists, ProxPatch only reboots a node when all placement groups are `active+clean`, sets the `noout` flag during the reboot, and waits for Ceph to recover before the next node.
+On hyper-converged clusters, ProxPatch marks all OSDs of a node as `out` right after enabling maintenance mode and marks them `in` again when maintenance mode is disabled. If Ceph is not installed, this is logged and all Ceph actions are skipped. Set `ceph_support: False` to skip all Ceph OSD handling.
 
 ## systemd Unit
 The service is shipped as `/lib/systemd/system/proxpatch.service`:
@@ -107,12 +51,12 @@ WantedBy=multi-user.target
 ```
 
 ## CLI Options
-| Option             | Description                                                    |
-| ------------------ | -------------------------------------------------------------- |
-| `-c`, `--config`   | Custom configuration file path                                 |
-| `-d`, `--debug`    | Run in debug mode                                              |
-| `-n`, `--dry-run`  | Only show what would be done; no changes are made (implies `--once`) |
-| `-o`, `--once`     | Run a single patch cycle and exit                              |
+| Option            | Description                                                         |
+| ----------------- | ------------------------------------------------------------------- |
+| `-c`, `--config`  | Custom configuration file path                                      |
+| `-d`, `--debug`   | Run in debug mode                                                   |
+| `--patch-now`     | Run a single patch cycle immediately and exit (alias: `--once`)     |
+| `--dry-run`       | Only show what would be done; no changes are made                   |
 
 ## Enable Debug Mode
 To enable debug mode, run ProxPatch with the `-d` flag. This will provide more detailed output for troubleshooting and monitoring the patching process. When using systemd, create an override with `systemctl edit proxpatch`:
@@ -123,4 +67,4 @@ ExecStart=
 ExecStart=/usr/bin/proxpatch -d
 ```
 
-When started from a terminal, ProxPatch logs to stderr; as a service it logs to the systemd journal (`journalctl -u proxpatch`).
+ProxPatch logs to syslog and to stderr; as a service the output is available via `journalctl -u proxpatch`.

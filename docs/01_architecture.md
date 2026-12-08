@@ -1,48 +1,52 @@
 # Architecture
 
-ProxPatch runs as a systemd service on **one** node of a Proxmox VE cluster. All cluster operations go through the Proxmox API via the local `pvesh` binary; requests for other nodes are proxied by Proxmox itself. SSH is only used where the API has no equivalent: running `apt-get dist-upgrade` and checking whether a node needs a reboot.
+ProxPatch runs as a systemd service on **one** node of a Proxmox VE cluster. All cluster operations go through the Proxmox VE API via the local `pvesh` binary; requests for other nodes are proxied by Proxmox itself. SSH (`root@<node-ip>`) is only used where the API has no equivalent: running `apt-get -y dist-upgrade`.
+
+ProxPatch requires at least **Proxmox VE 9.3** (9.3.1 or newer) on all cluster nodes.
 
 ## Modules
 
-| Module           | Responsibility                                                               |
-| ---------------- | ---------------------------------------------------------------------------- |
-| `workflow.rs`    | The rolling patch workflow, rollback and recovery                            |
-| `pve.rs`         | `pvesh` wrapper, waiting for worker tasks (UPIDs)                            |
-| `cluster.rs`     | Node and guest discovery, quorum and health checks, maintenance status      |
-| `updates.rs`     | Package index refresh, pending updates, `dist-upgrade`, reboot detection    |
-| `maintenance.rs` | Enabling/disabling node maintenance mode                                     |
-| `evacuate.rs`    | Migration planning for non-HA guests, migrations, waiting for an empty node |
-| `ceph.rs`        | PG health check and `noout` flag                                             |
-| `proxlb.rs`      | Stopping/starting ProxLB                                                     |
-| `state.rs`       | Persistent progress to finish interrupted work                               |
-| `ssh.rs`         | Remote command execution                                                     |
+| Module        | Responsibility                                                                 |
+| ------------- | ------------------------------------------------------------------------------ |
+| `main.rs`     | CLI arguments, main loop and sleeping between cycles                           |
+| `patch.rs`    | The rolling patch workflow, version check, evacuation, reboot and recovery     |
+| `pve.rs`      | `pvesh` wrapper: cluster status, versions, apt, tasks, maintenance, Ceph, reboot |
+| `ssh.rs`      | `apt-get -y dist-upgrade` on a node via SSH                                     |
+| `state.rs`    | Persists the node in maintenance to finish interrupted work                    |
+| `config.rs`   | Optional YAML configuration                                                    |
+| `logger.rs`   | Logging to syslog and stderr                                                   |
 
 ## Execution Flow
 
 ```mermaid
 flowchart TD
-    A([Start cycle]) --> R[Finish unfinished work<br/>from state file]
-    R --> B[Discover nodes via pvesh<br/>local node last]
-    B --> C{Next node}
-    C --> D[Refresh apt index & list updates via API]
-    D --> E[dist-upgrade via SSH]
-    E --> F{Reboot required?}
+    A([Start cycle]) --> R[Finish unfinished maintenance<br/>from state file]
+    R --> B[API: cluster status<br/>names, IPs, online state]
+    B --> Q{Quorate &<br/>all nodes online?}
+    Q -- No --> X[Abort cycle]
+    Q -- Yes --> V[API: version of every node]
+    V --> VC{All nodes on<br/>PVE 9.3.1 or newer?}
+    VC -- No --> X
+    VC -- Yes --> C{Next node<br/>local node last}
+    C --> D[API: refresh apt index & list updates]
+    D --> E[SSH: apt-get -y dist-upgrade]
+    E --> F{Kernel or glibc<br/>update?}
     F -- No --> C
-    F -- Yes --> G{Preflight:<br/>quorum, all nodes online,<br/>guests fit, Ceph clean}
-    G -- No --> C
-    G -- Yes --> H[Enable maintenance mode]
-    H --> I[Migrate non-HA guests]
-    I --> J[Wait until node is empty]
-    J --> K[Set Ceph noout, reboot via API]
-    K --> L[Wait for node to rejoin]
-    L --> M[Unset noout, disable maintenance,<br/>migrate guests back]
+    F -- Yes --> H[API: enable maintenance mode<br/>mark Ceph OSDs out]
+    H --> J[Wait until HA guests are migrated]
+    J --> K[API: reboot node]
+    K --> L[Wait for node to be back online]
+    L --> M[API: disable maintenance mode<br/>mark Ceph OSDs in]
     M --> C
-    C -- Done --> Z[Sleep interval]
+    C -- Done --> Z[Sleep sleep_wait_time]
+    X --> Z
+    Z --> A
 ```
 
 ## Safety Guarantees
-- Only one node is out of service at any time. A node is only taken down when the cluster is quorate, all members are online and no other node is in maintenance mode.
-- No guest downtime: HA guests are moved by the HA stack, other VMs are live-migrated. Nodes that cannot be emptied are not rebooted.
-- Failures before a reboot are rolled back and the node is skipped; failures after a reboot abort the cycle.
-- Progress is persisted, so an interrupted run (including ProxPatch rebooting its own node) is completed on the next start before anything else happens.
-- On hyper-converged clusters, Ceph must be healthy before and after every reboot; `noout` prevents rebalancing while a node is down.
+- Only one node is out of service at any time. A node is only taken down when the cluster is quorate and all members are online.
+- No cluster is patched unless every node runs Proxmox VE 9.3.1 or newer.
+- Nodes are only rebooted when a kernel or glibc update was installed.
+- HA guests are moved by the HA stack through maintenance mode. If they are not migrated within `migration_wait_time`, the node is not rebooted and maintenance mode is disabled again.
+- Any failure aborts the cycle, so no further node is taken down. A node that does not come back online within one hour stays in maintenance mode and a syslog error is logged.
+- The node in maintenance is persisted, so an interrupted run (including ProxPatch rebooting its own node) is completed on the next cycle before anything else happens.

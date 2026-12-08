@@ -5,3 +5,7 @@ sleep_wait_time: 43200
 
 # How long to wait for HA guests to migrate after enabling maintenance mode (default: 1h).
 migration_wait_time: 3600
+
+# Mark the Ceph OSDs of a node out/in while it is in maintenance (default: True).
+# Set to False to skip all Ceph OSD handling.
+ceph_support: True

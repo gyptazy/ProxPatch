@@ -19,7 +19,7 @@ const MIN_PVE_VERSION: (u64, u64, u64) = (9, 3, 1);
 
 pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
     if !dry_run {
-        recover()?;
+        recover(config)?;
     }
 
     let mut nodes = healthy_cluster_nodes()?;
@@ -81,7 +81,7 @@ fn check_versions(nodes: &[Node]) -> Result<()> {
 
 /// Disables maintenance mode on a node a previous run left in maintenance,
 /// typically the local node after it rebooted itself.
-fn recover() -> Result<()> {
+fn recover(config: &Config) -> Result<()> {
     let Some(state) = state::load()? else {
         return Ok(());
     };
@@ -90,7 +90,7 @@ fn recover() -> Result<()> {
     if !wait_node_online(&node, true, NODE_ONLINE_TIMEOUT)? {
         bail!("node {node} is still offline after {}s", NODE_ONLINE_TIMEOUT.as_secs());
     }
-    disable_maintenance(&node)?;
+    disable_maintenance(&node, config)?;
     state::clear()
 }
 
@@ -141,7 +141,7 @@ fn patch_node(node: &mut Node, config: &Config, dry_run: bool) -> Result<()> {
     info!("[{name}] Enabling maintenance mode");
     state::save(&name)?;
     pve::set_maintenance(&name, true)?;
-    set_osds(&name, false)?;
+    set_osds(&name, false, config)?;
 
     let migration_timeout = Duration::from_secs(config.migration_wait_time);
     if !wait_evacuated(&name, migration_timeout)? {
@@ -149,7 +149,7 @@ fn patch_node(node: &mut Node, config: &Config, dry_run: bool) -> Result<()> {
             "[{name}] HA guests were not migrated within {}s, not rebooting",
             config.migration_wait_time
         );
-        disable_maintenance(&name)?;
+        disable_maintenance(&name, config)?;
         state::clear()?;
         bail!("evacuation timed out");
     }
@@ -184,7 +184,7 @@ fn patch_node(node: &mut Node, config: &Config, dry_run: bool) -> Result<()> {
         bail!("node did not come back online");
     }
 
-    disable_maintenance(&name)?;
+    disable_maintenance(&name, config)?;
     state::clear()?;
     info!("[{name}] Node patched and back in service");
     Ok(())
@@ -218,14 +218,18 @@ fn wait_node_online(node: &str, online: bool, timeout: Duration) -> Result<bool>
 
 /// Disables maintenance mode and marks the node's Ceph OSDs `in` again,
 /// retrying while the node's services start up.
-fn disable_maintenance(node: &str) -> Result<()> {
+fn disable_maintenance(node: &str, config: &Config) -> Result<()> {
     retry(node, "Disabling maintenance mode", || pve::set_maintenance(node, false))?;
     info!("[{node}] Maintenance mode disabled");
-    retry(node, "Marking Ceph OSDs in", || set_osds(node, true))
+    retry(node, "Marking Ceph OSDs in", || set_osds(node, true, config))
 }
 
-/// Marks all Ceph OSDs of `node` `in` or `out`. Does nothing without Ceph.
-fn set_osds(node: &str, mark_in: bool) -> Result<()> {
+/// Marks all Ceph OSDs of `node` `in` or `out`. Does nothing without Ceph
+/// or when `ceph_support` is disabled.
+fn set_osds(node: &str, mark_in: bool, config: &Config) -> Result<()> {
+    if !config.ceph_support {
+        return Ok(());
+    }
     let action = if mark_in { "in" } else { "out" };
     let Some(osds) = pve::ceph_osds(node)? else {
         info!("[{node}] Ceph is not installed, skipping OSD handling");

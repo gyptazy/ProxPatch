@@ -28,7 +28,7 @@
 
 ---
 
-**ProxPatch** (written by [gyptazy](https://gyptazy.com/proxpatch/)) is a lightweight, automation-first patch orchestration tool for Proxmox VE clusters. It performs **rolling security updates** across nodes, safely migrates running VMs, reboots when required, and keeps cluster downtime to a minimum.
+**ProxPatch** (written by [gyptazy](https://gyptazy.com/proxpatch/)) is a lightweight, automation-first patch orchestration tool for Proxmox VE clusters. It performs **rolling security updates** across nodes, safely evacuates HA guests via maintenance mode, reboots when required, and keeps cluster downtime to a minimum.
 
 The design goal is simple:
 > [!TIP]
@@ -37,9 +37,9 @@ The design goal is simple:
 ## Overview
 ProxPatch is a rolling patch orchestration tool for Proxmox VE clusters that automates one of the most repetitive and risk-prone operational tasks: keeping cluster nodes updated without interrupting running workloads.
 
-Instead of manually draining nodes, migrating VMs, applying updates, and rebooting one host at a time, ProxPatch coordinates this process automatically. It inspects the cluster state, upgrades nodes via SSH, determines whether a reboot is required, migrates running guests away from affected nodes, and performs controlled reboots while keeping the cluster operational.
+Instead of manually draining nodes, migrating VMs, applying updates, and rebooting one host at a time, ProxPatch coordinates this process automatically. It inspects the cluster state, upgrades nodes via SSH, determines whether a reboot is required, puts affected nodes into maintenance mode so that HA guests are migrated away, and performs controlled reboots while keeping the cluster operational.
 
-The tool is intentionally minimal and transparent. It does not rely on external orchestration frameworks, databases, or API tokens. By using native Proxmox tooling (`pvesh`, `qm`, SSH) and a clear execution flow, ProxPatch remains easy to audit, predictable in behavior, and suitable for both homelabs and production environments. The initial idea was to implement this into my already exisiting [ProxLB](https://github.com/gyptazy/ProxLB) project which handles DRS alike load balancing of VMs across Proxmox clusters. However, missing API endpoints for patching and rebooting nodes in a rolling fashion made it necessary to implement this as a separate tool (or to always patch the Proxmox API which could lead into additional issues in long-term).
+The tool is intentionally minimal and transparent. It does not rely on external orchestration frameworks, databases, or API tokens. By using the Proxmox VE API through the native `pvesh` binary and SSH only for the package upgrade itself and a clear execution flow, ProxPatch remains easy to audit, predictable in behavior, and suitable for both homelabs and production environments. The initial idea was to implement this into my already exisiting [ProxLB](https://github.com/gyptazy/ProxLB) project which handles DRS alike load balancing of VMs across Proxmox clusters. However, missing API endpoints for patching and rebooting nodes in a rolling fashion made it necessary to implement this as a separate tool (or to always patch the Proxmox API which could lead into additional issues in long-term).
 
 At its core, ProxPatch follows a simple philosophy:
 
@@ -57,14 +57,18 @@ ProxPatch is not a full lifecycle manager or HA replacement. Instead, it focuses
 
 *Note*: You can find this in better quality at [YouTube](https://www.youtube.com/watch?v=pdlf3xWHKrQ&lc).
 
-## Requirements 
-ProxPatch is designed to run inside or alongside a Proxmox VE cluster and relies only on native tooling already present on most installations.
+## Requirements
+ProxPatch is designed to run inside a Proxmox VE cluster and relies only on native tooling already present on every installation.
 
-* Proxmox VE cluster (tested on 8.x and 9.x)
+> [!IMPORTANT]
+> ProxPatch requires at least **Proxmox VE 9.3** (9.3.1 or newer) on **all** cluster nodes. If any node runs an older version, ProxPatch logs an error and does not patch the cluster.
+
+* Proxmox VE cluster with **Proxmox VE 9.3 or newer** on every node
     * Minimum of three Nodes
-    * Cluster must maintain quorum during patching
+    * Cluster must be quorate and all nodes must be online
     * Shared storage (e.g. Ceph, NFS) for live migration
-* SSH access to all cluster nodes (the cluster's own root SSH trust works out of the box)
+    * Guests that must keep running during a reboot have to be **HA-managed**
+* Root SSH access from the ProxPatch node to all cluster nodes (the cluster's own root SSH trust works out of the box)
 * Optionally: [ProxLB](https://github.com/gyptazy/ProxLB)
 
 ## Installation
@@ -105,73 +109,98 @@ systemctl enable proxpatch
 systemctl start proxpatch
 ```
 
-To see what ProxPatch would do without changing anything, run a dry-run:
+The service patches the cluster right after starting and then repeats every `sleep_wait_time` (default: 12 hours).
+
+To patch the cluster immediately from the command line, run a single patch cycle in the foreground:
 
 ```bash
-proxpatch --dry-run
+proxpatch --patch-now
 ```
 
-Use `proxpatch --once` to run a single patch cycle in the foreground.
+The process exits when the cycle is done (exit code `0` on success, `1` on failure). To see what ProxPatch would do without changing anything, combine it with a dry-run:
+
+```bash
+proxpatch --patch-now --dry-run
+```
+
+| Option            | Description                                                                  |
+| ----------------- | ---------------------------------------------------------------------------- |
+| `-c`, `--config`  | Custom configuration file path (default: `/etc/proxpatch/proxpatch.yaml`)    |
+| `--patch-now`     | Run a single patch cycle immediately and exit (alias: `--once`)              |
+| `--dry-run`       | Only show pending updates and reboot decisions; no changes are made          |
+| `-d`, `--debug`   | Enable debug logging                                                         |
+
+ProxPatch logs to syslog and to stderr (`journalctl -u proxpatch` when running as a service).
 
 ## How it Works
 
-ProxPatch runs on one node of the cluster and talks to the Proxmox API through the local `pvesh` binary. Requests for other nodes are proxied by Proxmox itself, so no API tokens are needed. SSH is only used for the two things the API cannot do: running `apt-get dist-upgrade` and checking whether a node needs a reboot.
+ProxPatch runs on one node of the cluster and talks to the Proxmox VE API through the local `pvesh` binary. Requests for other nodes are proxied by Proxmox itself, so no API tokens are needed. SSH (`root@<node-ip>`) is only used for the one thing the API cannot do: running `apt-get -y dist-upgrade`.
 
-Nodes are processed one after another, sorted by name. The node ProxPatch runs on always goes **last**, because it reboots itself.
+### Cluster Checks
+At the start of every cycle, ProxPatch:
+
+1. **Discovers the nodes** – `pvesh get /cluster/status` provides the names, IPs and online state of all nodes.
+2. **Checks the cluster health** – the cluster must be quorate and no node may be offline. Otherwise the cycle is aborted.
+3. **Checks the versions** – `pvesh get /nodes/{node}/version` is queried for every node. If any node is below Proxmox VE 9.3.1, an error is logged and the cycle is aborted before anything is changed.
+
+Nodes are then processed one after another. The node ProxPatch runs on always goes **last**, because it reboots itself.
 
 ### Per Node
 
-1. **Check for updates** – `pvesh create /nodes/{node}/apt/update` refreshes the package index, `pvesh get /nodes/{node}/apt/update` lists pending updates.
-2. **Upgrade** – `apt-get -y dist-upgrade` via SSH (non-interactive, keeping existing config files). If the upgrade contains a kernel or glibc package, `/var/run/reboot-required` is created so the requirement survives an interrupted run.
-3. **Reboot required?** – A node is rebooted when `/var/run/reboot-required` exists or when a newer (or pinned) kernel is installed than the one running. This also catches nodes that were upgraded manually without a reboot.
-4. **Preflight** – Before anything is changed, ProxPatch verifies:
-   * the cluster is quorate, all nodes are online and no other node is in maintenance mode
-   * all running non-HA guests fit onto the remaining nodes (memory)
-   * Ceph placement groups are `active+clean` (hyper-converged clusters)
-5. **Maintenance mode** – `pvesh set /nodes/{node}/maintenance --maintenance-mode enable` (falls back to `ha-manager crm-command node-maintenance` on older releases). The HA stack moves all HA-managed guests away.
-6. **Evacuate** – Running guests that are not HA-managed are live-migrated by ProxPatch to the node with the most free memory. ProxPatch then waits until no guest is running on the node and no migration task is active.
-7. **Reboot** – Ceph `noout` is set, then `pvesh create /nodes/{node}/status --command reboot`.
-8. **Wait** – until the node went down, rejoined the cluster, its API answers and the cluster is quorate.
-9. **Back into service** – `noout` is unset, maintenance mode is disabled (HA guests return), ProxPatch migrates its non-HA guests back and waits for Ceph to be clean before the next node.
+1. **Health check** – the cluster must still be quorate with all nodes online.
+2. **Check for updates** – `pvesh create /nodes/{node}/apt/update` refreshes the package index, `pvesh get /nodes/{node}/apt/update` lists pending updates. Nodes without updates are skipped.
+3. **Reboot required?** – A reboot is required when a kernel (`proxmox-kernel-*`, `pve-kernel-*`, `linux-image-*`, `proxmox-default-kernel`) or glibc (`libc6`, `libc-bin`) update is pending.
+4. **Upgrade** – `apt-get -y dist-upgrade` via `ssh root@<node-ip>` (non-interactive, keeping existing config files). ProxPatch waits until the upgrade has finished.
+5. **Maintenance mode** – only if a reboot is required: `pvesh set /nodes/{node}/maintenance --maintenance-mode enable`. The HA stack moves all HA-managed guests away.
+6. **Ceph OSDs** – all OSDs of the node (`pvesh get /nodes/{node}/ceph/osd`) are marked out via `pvesh create /nodes/{node}/ceph/osd/{id}/out`. Without Ceph, or with `ceph_support: False` in the config, this step is skipped.
+7. **Evacuate** – ProxPatch waits until no running HA guest is left on the node, for at most `migration_wait_time` (default: 1 hour). Running guests that are not HA-managed are **not** migrated; they are listed as a warning and will be affected by the reboot.
+8. **Reboot** – `pvesh create /nodes/{node}/status --command reboot`.
+9. **Wait** – until the node went offline and is back online in `/cluster/status`, for at most one hour.
+10. **Back into service** – `pvesh set /nodes/{node}/maintenance --maintenance-mode disable` and all OSDs are marked in again via `pvesh create /nodes/{node}/ceph/osd/{id}/in`.
 
-ProxLB is stopped while nodes are being rebooted and started again afterwards.
+After all nodes are done, ProxPatch sleeps for `sleep_wait_time` (default: 12 hours) and starts the next cycle.
 
 ### Safety
 
-* If anything fails **before** the reboot (upgrade, evacuation, health check), the changes are rolled back and the node is skipped. The remaining nodes are still processed.
-* If anything fails **after** the reboot (node does not come back, Ceph not healthy), the cycle is aborted so no further node is taken down.
-* Progress is stored in `/var/lib/proxpatch/state.json`. When ProxPatch reboots its own node, or is interrupted otherwise, the next start finishes the open work (disable maintenance mode, unset `noout`, migrate guests back) before it does anything else. While work is unfinished, ProxPatch retries every 5 minutes.
-* If a node still runs an old kernel after the reboot (e.g. a broken boot configuration), a warning is logged and the node is not rebooted again for that kernel, preventing reboot loops.
-
-After a cycle, ProxPatch sleeps for `interval_hours` (default: 6 hours).
+* Only one node is taken out of service at a time, and only while the cluster is quorate and all nodes are online.
+* Any failure aborts the whole cycle, so no further node is touched. The next attempt happens after `sleep_wait_time`.
+* If HA guests are not migrated within `migration_wait_time`, the node is **not** rebooted: maintenance mode is disabled and the OSDs are marked in again.
+* If a node does not come back online within one hour, a syslog error is logged and the node stays in maintenance mode for manual inspection.
+* The node in maintenance is stored in `/var/lib/proxpatch/state.json`. When ProxPatch reboots its own node, or is interrupted otherwise, the next cycle first disables maintenance mode and marks the OSDs in again before anything else happens.
 
 ### Flow Diagram
 
 ```mermaid
 flowchart TD
-    A([Start cycle]) --> R{Unfinished work<br/>in state file?}
-    R -- Yes --> R1[Wait for node, disable maintenance,<br/>unset noout, migrate guests back]
+    A([Start cycle]) --> R{Unfinished maintenance<br/>in state file?}
+    R -- Yes --> R1[Wait for node online,<br/>disable maintenance, OSDs in]
     R1 --> B
-    R -- No --> B[Discover nodes via pvesh<br/>local node last]
-    B --> C{Next node}
+    R -- No --> B[API: cluster status<br/>names, IPs, online state]
+    B --> Q{Quorate &<br/>all nodes online?}
+    Q -- No --> ABORT[Log error<br/>abort cycle]
+    Q -- Yes --> V[API: version of every node]
+    V --> VC{All nodes on<br/>PVE 9.3.1 or newer?}
+    VC -- No --> ABORT
+    VC -- Yes --> C{Next node<br/>local node last}
 
-    C --> D[API: refresh apt index & list pending updates]
-    D --> E[SSH: apt-get dist-upgrade]
-    E --> F{Reboot required?<br/>marker file / kernel / glibc}
+    C --> D[API: refresh apt index &<br/>list pending updates]
+    D --> U{Updates<br/>available?}
+    U -- No --> C
+    U -- Yes --> E[SSH root@IP:<br/>apt-get -y dist-upgrade]
+    E --> F{Kernel or glibc<br/>update?}
     F -- No --> C
-    F -- Yes --> G{Preflight OK?<br/>quorum, nodes online,<br/>guests fit, Ceph clean}
-    G -- No --> SK[Skip node] --> C
-    G -- Yes --> H[Enable maintenance mode<br/>HA moves HA guests]
-    H --> I[Live-migrate non-HA guests]
-    I --> J{Node empty?}
-    J -- Timeout --> RB[Roll back & skip node] --> C
-    J -- Yes --> K[Set Ceph noout<br/>API: reboot node]
-    K --> L{Node back online<br/>& quorate?}
-    L -- Timeout --> ABORT[Abort cycle]
-    L -- Yes --> M[Unset noout, disable maintenance,<br/>migrate guests back, wait for Ceph]
+    F -- Yes --> H[API: enable maintenance mode<br/>API: mark Ceph OSDs out]
+    H --> J{HA guests migrated within<br/>migration_wait_time?}
+    J -- No --> RB[Disable maintenance<br/>mark OSDs in] --> ABORT
+    J -- Yes --> K[API: reboot node]
+    K --> L{Node back online<br/>within 1 hour?}
+    L -- No --> ABORT2[Syslog error, abort cycle<br/>node stays in maintenance]
+    L -- Yes --> M[API: disable maintenance mode<br/>API: mark Ceph OSDs in]
     M --> C
 
-    C -- All nodes done --> Z[Start ProxLB again<br/>sleep interval_hours]
+    C -- All nodes done --> Z[Sleep sleep_wait_time<br/>default 12 hours]
+    ABORT --> Z
+    ABORT2 --> Z
     Z --> A
 ```
 
