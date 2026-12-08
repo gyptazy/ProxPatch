@@ -193,9 +193,10 @@ pub fn ceph_osds(node: &str) -> Result<Option<Vec<u64>>> {
 fn collect_host_osds(item: &Value, node: &str, in_host: bool, ids: &mut Vec<u64>) {
     let kind = item.get("type").and_then(Value::as_str);
     let in_host = in_host
-        || (kind == Some("host") && item.get("name").and_then(Value::as_str) == Some(node));
+        || (kind == Some("host")
+            && item.get("name").and_then(Value::as_str).is_some_and(|n| is_host(n, node)));
     if in_host && kind == Some("osd") {
-        if let Some(id) = item.get("id").and_then(Value::as_u64) {
+        if let Some(id) = osd_id(item) {
             ids.push(id);
         }
     }
@@ -204,6 +205,22 @@ fn collect_host_osds(item: &Value, node: &str, in_host: bool, ids: &mut Vec<u64>
             collect_host_osds(child, node, in_host, ids);
         }
     }
+}
+
+/// Compares a CRUSH host name with a PVE node name, ignoring case and domain.
+fn is_host(crush_name: &str, node: &str) -> bool {
+    let short = |n: &str| n.split('.').next().unwrap_or(n).to_ascii_lowercase();
+    short(crush_name) == short(node)
+}
+
+/// PVE may encode OSD ids as numbers or strings; fall back to the `osd.N` name.
+fn osd_id(item: &Value) -> Option<u64> {
+    match item.get("id") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+    .or_else(|| item.get("name")?.as_str()?.strip_prefix("osd.")?.parse().ok())
 }
 
 /// Marks an OSD as `in` or `out` of the cluster.
@@ -302,6 +319,22 @@ mod tests {
         let mut ids = Vec::new();
         collect_host_osds(&tree["root"], "pve1", false, &mut ids);
         assert_eq!(ids, vec![0, 2]);
+    }
+
+    #[test]
+    fn collects_osds_with_string_ids_and_fqdn_host() {
+        let tree = json!({"root": {"children": [{
+            "type": "root", "name": "default", "id": "-1",
+            "children": [
+                {"type": "host", "name": "PVE1.example.com", "id": "-3", "children": [
+                    {"type": "osd", "name": "osd.0", "id": "0"},
+                    {"type": "osd", "name": "osd.4"}
+                ]}
+            ]
+        }]}});
+        let mut ids = Vec::new();
+        collect_host_osds(&tree["root"], "pve1", false, &mut ids);
+        assert_eq!(ids, vec![0, 4]);
     }
 
     #[test]

@@ -273,6 +273,10 @@ fn set_osds(node: &str, mark_in: bool, config: &Config) -> Result<()> {
         info!("[{node}] Ceph is not installed, skipping OSD handling");
         return Ok(());
     };
+    if osds.is_empty() {
+        warn!("[{node}] No Ceph OSDs found below CRUSH host {node}, skipping OSD handling");
+        return Ok(());
+    }
     for id in osds {
         info!("[{node}] Marking Ceph OSD {id} {action}");
         pve::ceph_osd_set(node, id, mark_in)?;
