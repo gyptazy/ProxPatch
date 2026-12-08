@@ -9,3 +9,8 @@ migration_wait_time: 3600
 # Mark the Ceph OSDs of a node out/in while it is in maintenance (default: True).
 # Set to False to skip all Ceph OSD handling.
 ceph_support: True
+
+# Patch the cluster even if some nodes are offline (default: False).
+# Offline nodes are skipped. The cluster must still be quorate, and a node is only
+# taken down if the cluster stays quorate without it.
+ignore_all_nodes_online: False

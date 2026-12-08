@@ -17,6 +17,8 @@ pub struct Config {
     pub migration_wait_time: u64,
     /// Mark the Ceph OSDs of a node out/in during its maintenance.
     pub ceph_support: bool,
+    /// Patch the cluster even if some nodes are offline (offline nodes are skipped).
+    pub ignore_all_nodes_online: bool,
 }
 
 impl Default for Config {
@@ -25,6 +27,7 @@ impl Default for Config {
             sleep_wait_time: 12 * 60 * 60,
             migration_wait_time: 60 * 60,
             ceph_support: true,
+            ignore_all_nodes_online: false,
         }
     }
 }
@@ -55,6 +58,7 @@ mod tests {
         assert_eq!(config.sleep_wait_time, 60);
         assert_eq!(config.migration_wait_time, 3600);
         assert!(config.ceph_support);
+        assert!(!config.ignore_all_nodes_online);
     }
 
     #[test]

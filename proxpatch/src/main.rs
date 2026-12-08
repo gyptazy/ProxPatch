@@ -47,11 +47,12 @@ fn main() {
         }
     };
     info!(
-        "proxpatch {} started (sleep_wait_time={}s, migration_wait_time={}s, ceph_support={}, dry_run={})",
+        "proxpatch {} started (sleep_wait_time={}s, migration_wait_time={}s, ceph_support={}, ignore_all_nodes_online={}, dry_run={})",
         env!("CARGO_PKG_VERSION"),
         config.sleep_wait_time,
         config.migration_wait_time,
         config.ceph_support,
+        config.ignore_all_nodes_online,
         cli.dry_run
     );
 

@@ -140,7 +140,7 @@ ProxPatch runs on one node of the cluster and talks to the Proxmox VE API throug
 At the start of every cycle, ProxPatch:
 
 1. **Discovers the nodes** – `pvesh get /cluster/status` provides the names, IPs and online state of all nodes.
-2. **Checks the cluster health** – the cluster must be quorate and no node may be offline. Otherwise the cycle is aborted.
+2. **Checks the cluster health** – the cluster must be quorate and no node may be offline. Otherwise the cycle is aborted. With `ignore_all_nodes_online: True`, offline nodes are skipped instead, as long as the cluster stays quorate with one more node down.
 3. **Checks the versions** – `pvesh get /nodes/{node}/version` is queried for every node. If any node is below Proxmox VE 9.3.1, an error is logged and the cycle is aborted before anything is changed.
 
 Nodes are then processed one after another. The node ProxPatch runs on always goes **last**, because it reboots itself.

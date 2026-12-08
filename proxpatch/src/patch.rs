@@ -22,7 +22,7 @@ pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
         recover(config)?;
     }
 
-    let mut nodes = healthy_cluster_nodes()?;
+    let mut nodes = healthy_cluster_nodes(config)?;
     order_nodes(&mut nodes, local_hostname().as_deref())?;
 
     for node in &mut nodes {
@@ -49,7 +49,7 @@ pub fn run_cycle(config: &Config, dry_run: bool) -> Result<()> {
 
     for node in &mut nodes {
         // Never touch the next node unless the whole cluster is back in shape.
-        healthy_cluster_nodes()?;
+        healthy_cluster_nodes(config)?;
         patch_node(node, config, dry_run).with_context(|| format!("node {}", node.name))?;
     }
     Ok(())
@@ -115,17 +115,34 @@ fn recover(config: &Config) -> Result<()> {
     state::clear()
 }
 
-/// Returns all cluster nodes, failing unless the cluster is quorate and every node is online.
-fn healthy_cluster_nodes() -> Result<Vec<Node>> {
+/// Returns the online cluster nodes, failing unless the cluster is quorate and every
+/// node is online. With `ignore_all_nodes_online`, offline nodes are skipped instead,
+/// as long as taking down one more node keeps the cluster quorate.
+fn healthy_cluster_nodes(config: &Config) -> Result<Vec<Node>> {
     let status = pve::cluster_status()?;
     if !status.quorate {
         bail!("cluster is not quorate");
     }
-    let offline: Vec<_> = status.nodes.iter().filter(|n| !n.online).map(|n| n.name.as_str()).collect();
-    if !offline.is_empty() {
-        bail!("nodes offline: {}", offline.join(", "));
+    let total = status.nodes.len();
+    let (online, offline): (Vec<_>, Vec<_>) = status.nodes.into_iter().partition(|n| n.online);
+    if offline.is_empty() {
+        return Ok(online);
     }
-    Ok(status.nodes)
+    let names = offline.iter().map(|n| n.name.as_str()).collect::<Vec<_>>().join(", ");
+    if !config.ignore_all_nodes_online {
+        bail!("nodes offline: {names}");
+    }
+    if !keeps_quorum(online.len(), total) {
+        bail!("nodes offline: {names}; rebooting another node would lose quorum");
+    }
+    warn!("Ignoring offline nodes (ignore_all_nodes_online): {names}");
+    Ok(online)
+}
+
+/// Whether the cluster stays quorate with one of the `online` nodes down
+/// (assuming one vote per node).
+fn keeps_quorum(online: usize, total: usize) -> bool {
+    online.saturating_sub(1) > total / 2
 }
 
 fn patch_node(node: &mut Node, config: &Config, dry_run: bool) -> Result<()> {
@@ -313,6 +330,16 @@ mod tests {
         order_nodes(&mut nodes, Some("pve1")).unwrap();
         assert_eq!(names(&nodes), ["pve2", "pve3", "pve1"]);
         assert!(nodes[2].local);
+    }
+
+    #[test]
+    fn quorum_with_one_more_node_down() {
+        assert!(keeps_quorum(4, 5));
+        assert!(!keeps_quorum(3, 5));
+        assert!(keeps_quorum(3, 3));
+        assert!(!keeps_quorum(2, 3));
+        assert!(keeps_quorum(4, 4));
+        assert!(!keeps_quorum(3, 4));
     }
 
     #[test]

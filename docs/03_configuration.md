@@ -23,10 +23,28 @@ sleep_wait_time: 43200
 migration_wait_time: 3600
 # Mark the Ceph OSDs of a node out/in while it is in maintenance (default: True).
 ceph_support: True
+# Patch the cluster even if some nodes are offline (default: False).
+ignore_all_nodes_online: False
 ```
 
 ### Guests That Are Not HA-Managed
 Maintenance mode only moves HA-managed guests. ProxPatch does not migrate other guests; running non-HA guests are listed as a warning before the reboot and are affected by it. Add guests that must keep running to HA.
+
+### Offline Nodes
+By default, ProxPatch only patches when every node is online. Setting `ignore_all_nodes_online: True` overrides this check.
+
+What happens when it's `True`:
+
+- **Offline nodes:** they're logged as a warning and left out of the cycle. Their version isn't checked, they aren't patched, and they aren't rebooted, since ProxPatch can't reach them anyway.
+- **Quorum:** the cluster must still be quorate. That check isn't affected by this option.
+- **Quorum safeguard:** the cycle is aborted if taking one more node down for its reboot would lose quorum. Without quorum, HA nodes fence themselves, which would bring down the remaining cluster. In practice:
+
+| Nodes | Online | Patching allowed?             |
+| ----- | ------ | ----------------------------- |
+| 5     | 4      | yes (3 of 5 stay up)          |
+| 5     | 3      | no                            |
+| 4     | 3      | no (2 of 4 is not a majority) |
+| 3     | 2      | no                            |
 
 ### Ceph
 On hyper-converged clusters, ProxPatch marks all OSDs of a node as `out` right after enabling maintenance mode and marks them `in` again when maintenance mode is disabled. If Ceph is not installed, this is logged and all Ceph actions are skipped. Set `ceph_support: False` to skip all Ceph OSD handling.
