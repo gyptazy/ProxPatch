@@ -22,9 +22,9 @@ struct Cli {
     #[arg(short, long, default_value = config::DEFAULT_CONFIG_PATH)]
     config: PathBuf,
 
-    /// Run a single patch cycle and exit instead of looping forever.
-    #[arg(long)]
-    once: bool,
+    /// Patch the cluster immediately (single cycle) and exit instead of running as a daemon.
+    #[arg(long, visible_alias = "once")]
+    patch_now: bool,
 
     /// Only report what would be done; do not upgrade, enter maintenance or reboot.
     #[arg(long)]
@@ -55,13 +55,14 @@ fn main() {
     );
 
     loop {
-        match patch::run_cycle(&config, cli.dry_run) {
+        let result = patch::run_cycle(&config, cli.dry_run);
+        match &result {
             Ok(()) => info!("Patch cycle finished successfully"),
             Err(err) => error!("Patch cycle aborted: {err:#}"),
         }
 
-        if cli.once {
-            break;
+        if cli.patch_now {
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
         info!("Sleeping for {} seconds until the next cycle", config.sleep_wait_time);
         thread::sleep(Duration::from_secs(config.sleep_wait_time));
