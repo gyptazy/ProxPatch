@@ -52,7 +52,20 @@ fn pvesh(method: &str, path: &str, params: &[(&str, &str)]) -> Result<Value> {
     if stdout.trim().is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&stdout).with_context(|| format!("invalid JSON from pvesh {method} {path}"))
+    // Calls that spawn a worker task run it in the foreground and print the
+    // task log before the JSON result, so fall back to the raw output.
+    Ok(serde_json::from_str(&stdout).unwrap_or_else(|_| Value::String(stdout.into_owned())))
+}
+
+/// Extracts the task id from pvesh output, which may include the task log.
+fn extract_upid(output: &Value) -> Option<String> {
+    let text = output.as_str()?;
+    let start = text.rfind("UPID:")?;
+    let upid: String = text[start..]
+        .chars()
+        .take_while(|c| *c != '"' && !c.is_whitespace())
+        .collect();
+    Some(upid)
 }
 
 /// PVE returns booleans as 0/1 integers in most places; accept both forms.
@@ -97,9 +110,9 @@ fn parse_cluster_status(entries: &[Value]) -> ClusterStatus {
 
 /// Refreshes the package index on `node` and waits for the task to finish.
 pub fn apt_refresh(node: &str, timeout: Duration) -> Result<()> {
-    let upid = pvesh("create", &format!("/nodes/{node}/apt/update"), &[])?;
-    let upid = upid.as_str().context("apt update did not return a task id")?;
-    wait_task(node, upid, timeout)
+    let output = pvesh("create", &format!("/nodes/{node}/apt/update"), &[])?;
+    let upid = extract_upid(&output).context("apt update did not return a task id")?;
+    wait_task(node, &upid, timeout)
 }
 
 /// Returns the names of all packages that have an update pending on `node`.
@@ -199,6 +212,21 @@ mod tests {
         assert!(status.nodes[0].local && status.nodes[0].online);
         assert!(!status.nodes[1].online);
         assert_eq!(status.nodes[1].ip.as_deref(), Some("10.0.0.2"));
+    }
+
+    #[test]
+    fn extracts_upid_from_task_log() {
+        let output = Value::String(
+            "starting apt-get updateHit:1 http://deb.debian.org/debian trixie InRelease\n\
+             Reading package lists...\n\"UPID:pve03:00093428:01249077:6B181154:aptupdate::root@pam:\"\n"
+                .into(),
+        );
+        assert_eq!(
+            extract_upid(&output).as_deref(),
+            Some("UPID:pve03:00093428:01249077:6B181154:aptupdate::root@pam:")
+        );
+        let plain = Value::String("UPID:pve03:1:2:3:aptupdate::root@pam:".into());
+        assert_eq!(extract_upid(&plain).as_deref(), Some("UPID:pve03:1:2:3:aptupdate::root@pam:"));
     }
 
     #[test]
