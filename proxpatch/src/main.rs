@@ -1,57 +1,69 @@
-mod ceph;
-mod cli;
-mod cluster;
 mod config;
-mod evacuate;
-mod logging;
-mod maintenance;
-mod models;
-mod proxlb;
+mod logger;
+mod patch;
 mod pve;
 mod ssh;
 mod state;
-mod updates;
-mod util;
-mod workflow;
+
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use clap::Parser;
 use log::{error, info};
-use std::process::ExitCode;
-use std::time::Duration;
 
-use cli::Cli;
+use crate::config::Config;
 
-/// Retry interval while a node is still out of service from a failed cycle.
-const RETRY_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Rolling patch automation for Proxmox VE clusters.
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Cli {
+    /// Path to the YAML configuration file (optional).
+    #[arg(short, long, default_value = config::DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
 
-fn main() -> ExitCode {
+    /// Run a single patch cycle and exit instead of looping forever.
+    #[arg(long)]
+    once: bool,
+
+    /// Only report what would be done; do not upgrade, enter maintenance or reboot.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Enable debug logging.
+    #[arg(short, long)]
+    debug: bool,
+}
+
+fn main() {
     let cli = Cli::parse();
-    logging::init(cli.debug);
-    info!("→ Starting ProxPatch v{} (https://gyptazy.com/proxpatch/)", env!("CARGO_PKG_VERSION"));
+    logger::init(cli.debug);
+
+    let config = match Config::load(&cli.config) {
+        Ok(config) => config,
+        Err(err) => {
+            error!("Failed to load configuration: {err:#}");
+            std::process::exit(1);
+        }
+    };
+    info!(
+        "proxpatch {} started (sleep_wait_time={}s, migration_wait_time={}s, dry_run={})",
+        env!("CARGO_PKG_VERSION"),
+        config.sleep_wait_time,
+        config.migration_wait_time,
+        cli.dry_run
+    );
 
     loop {
-        // The config is re-read every cycle so changes apply without a restart.
-        let (result, wait) = match config::load(cli.config.as_deref()) {
-            Ok(cfg) => {
-                let result = workflow::run_cycle(&cfg, cli.dry_run);
-                let wait = if workflow::has_unfinished_work(&cfg) {
-                    RETRY_INTERVAL
-                } else {
-                    cfg.interval()
-                };
-                (result, wait)
-            }
-            Err(e) => (Err(e), config::Config::default().interval()),
-        };
-
-        if let Err(e) = &result {
-            error!("✗ Patch cycle failed: {:#}", e);
-        }
-        if cli.once || cli.dry_run {
-            return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        match patch::run_cycle(&config, cli.dry_run) {
+            Ok(()) => info!("Patch cycle finished successfully"),
+            Err(err) => error!("Patch cycle aborted: {err:#}"),
         }
 
-        info!("→ Next patch cycle in {} minutes", wait.as_secs() / 60);
-        std::thread::sleep(wait);
+        if cli.once {
+            break;
+        }
+        info!("Sleeping for {} seconds until the next cycle", config.sleep_wait_time);
+        thread::sleep(Duration::from_secs(config.sleep_wait_time));
     }
 }

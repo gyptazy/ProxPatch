@@ -1,125 +1,210 @@
-//! Thin wrapper around the local `pvesh` CLI.
-//!
-//! ProxPatch runs on a cluster node, so every API call goes through the local
-//! `pvesh` binary. Requests for other nodes (`/nodes/{node}/...`) are proxied
-//! by Proxmox itself, which means no API tokens or credentials are required.
+//! Thin wrapper around the PVE API, accessed through `pvesh` on the local node.
+//! `pvesh` runs as root and transparently proxies `/nodes/{node}/...` calls to
+//! other cluster members, so no API credentials are required.
 
-use anyhow::{anyhow, bail, Context, Result};
-use log::{debug, warn};
-use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
-use crate::util::wait_until;
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub name: String,
+    pub ip: Option<String>,
+    pub online: bool,
+    pub local: bool,
+    pub reboot_required: bool,
+}
 
-fn call(method: &str, path: &str, args: &[(&str, &str)]) -> Result<Value> {
+#[derive(Debug)]
+pub struct ClusterStatus {
+    pub quorate: bool,
+    pub nodes: Vec<Node>,
+}
+
+/// A guest (VM or CT) as reported by `/cluster/resources`.
+#[derive(Debug)]
+pub struct Guest {
+    pub id: String,
+    pub node: String,
+    pub running: bool,
+    pub ha_managed: bool,
+}
+
+fn pvesh(method: &str, path: &str, params: &[(&str, &str)]) -> Result<Value> {
     let mut cmd = Command::new("pvesh");
-    cmd.arg(method).arg(path);
-    for (key, value) in args {
+    cmd.args([method, path, "--output-format", "json"]);
+    for (key, value) in params {
         cmd.arg(format!("--{key}")).arg(value);
     }
-    cmd.args(["--output-format", "json"]).stdin(Stdio::null());
-
-    debug!("→ pvesh {} {} {:?}", method, path, args);
     let output = cmd
         .output()
-        .with_context(|| format!("failed to execute 'pvesh {method} {path}'"))?;
-
+        .with_context(|| format!("failed to execute pvesh {method} {path}"))?;
     if !output.status.success() {
         bail!(
-            "'pvesh {} {}' failed: {}",
-            method,
-            path,
+            "pvesh {method} {path} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stdout = stdout.trim();
-    if stdout.is_empty() {
+    if stdout.trim().is_empty() {
         return Ok(Value::Null);
     }
-
-    // Some endpoints print plain text (e.g. task logs) instead of JSON.
-    Ok(serde_json::from_str(stdout).unwrap_or_else(|_| Value::String(stdout.to_string())))
+    serde_json::from_str(&stdout).with_context(|| format!("invalid JSON from pvesh {method} {path}"))
 }
 
-pub fn get<T: DeserializeOwned>(path: &str) -> Result<T> {
-    get_with(path, &[])
-}
-
-pub fn get_with<T: DeserializeOwned>(path: &str, args: &[(&str, &str)]) -> Result<T> {
-    let value = call("get", path, args)?;
-    serde_json::from_value(value).with_context(|| format!("unexpected response from GET {path}"))
-}
-
-pub fn set(path: &str, args: &[(&str, &str)]) -> Result<Value> {
-    call("set", path, args)
-}
-
-pub fn create(path: &str, args: &[(&str, &str)]) -> Result<Value> {
-    call("create", path, args)
-}
-
-/// Runs a `create` call and, if it spawned a worker task, waits for it to finish.
-pub fn create_and_wait(path: &str, args: &[(&str, &str)], timeout: Duration) -> Result<()> {
-    match create(path, args)? {
-        Value::String(upid) if upid.starts_with("UPID:") => wait_task(&upid, timeout),
-        _ => Ok(()),
+/// PVE returns booleans as 0/1 integers in most places; accept both forms.
+fn flag(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+        Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct TaskStatus {
-    status: String,
-    exitstatus: Option<String>,
+fn str_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-/// Extracts the node name from a UPID (`UPID:<node>:<pid>:...`).
-pub fn upid_node(upid: &str) -> Result<&str> {
-    let mut parts = upid.split(':');
-    match (parts.next(), parts.next()) {
-        (Some("UPID"), Some(node)) if !node.is_empty() => Ok(node),
-        _ => Err(anyhow!("invalid UPID '{upid}'")),
+pub fn cluster_status() -> Result<ClusterStatus> {
+    let entries = pvesh("get", "/cluster/status", &[])?;
+    let entries = entries.as_array().context("unexpected /cluster/status format")?;
+    Ok(parse_cluster_status(entries))
+}
+
+fn parse_cluster_status(entries: &[Value]) -> ClusterStatus {
+    // A standalone node has no "cluster" entry; it is trivially quorate.
+    let mut quorate = true;
+    let mut nodes = Vec::new();
+    for entry in entries {
+        match entry.get("type").and_then(Value::as_str) {
+            Some("cluster") => quorate = flag(&entry["quorate"]),
+            Some("node") => nodes.push(Node {
+                name: str_field(entry, "name").unwrap_or_default(),
+                ip: str_field(entry, "ip"),
+                online: flag(&entry["online"]),
+                local: flag(&entry["local"]),
+                reboot_required: false,
+            }),
+            _ => {}
+        }
     }
+    ClusterStatus { quorate, nodes }
 }
 
-/// Polls a worker task until it has stopped and checks its exit status.
-pub fn wait_task(upid: &str, timeout: Duration) -> Result<()> {
-    let path = format!("/nodes/{}/tasks/{}/status", upid_node(upid)?, upid);
-    let mut exitstatus = None;
+/// Refreshes the package index on `node` and waits for the task to finish.
+pub fn apt_refresh(node: &str, timeout: Duration) -> Result<()> {
+    let upid = pvesh("create", &format!("/nodes/{node}/apt/update"), &[])?;
+    let upid = upid.as_str().context("apt update did not return a task id")?;
+    wait_task(node, upid, timeout)
+}
 
-    wait_until(&format!("task {upid}"), timeout, Duration::from_secs(2), || {
-        let status: TaskStatus = get(&path)?;
-        if status.status == "stopped" {
-            exitstatus = Some(status.exitstatus.unwrap_or_default());
+/// Returns the names of all packages that have an update pending on `node`.
+pub fn apt_updates(node: &str) -> Result<Vec<String>> {
+    let list = pvesh("get", &format!("/nodes/{node}/apt/update"), &[])?;
+    let list = list.as_array().context("unexpected apt update list format")?;
+    Ok(list.iter().filter_map(|p| str_field(p, "Package")).collect())
+}
+
+/// Packages whose update only becomes effective after a reboot.
+pub fn needs_reboot(package: &str) -> bool {
+    const PREFIXES: &[&str] = &["proxmox-kernel-", "pve-kernel-", "linux-image-"];
+    const NAMES: &[&str] = &["proxmox-default-kernel", "libc6", "libc-bin"];
+    NAMES.contains(&package) || PREFIXES.iter().any(|p| package.starts_with(p))
+}
+
+fn wait_task(node: &str, upid: &str, timeout: Duration) -> Result<()> {
+    let path = format!("/nodes/{node}/tasks/{upid}/status");
+    let ok = wait_until(timeout, Duration::from_secs(3), || {
+        let status = pvesh("get", &path, &[])?;
+        if str_field(&status, "status").as_deref() != Some("stopped") {
+            return Ok(false);
+        }
+        match str_field(&status, "exitstatus").as_deref() {
+            Some("OK") => Ok(true),
+            other => bail!("task {upid} failed: {}", other.unwrap_or("unknown")),
+        }
+    })?;
+    if !ok {
+        bail!("task {upid} did not finish within {}s", timeout.as_secs());
+    }
+    Ok(())
+}
+
+pub fn set_maintenance(node: &str, enable: bool) -> Result<()> {
+    let mode = if enable { "enable" } else { "disable" };
+    pvesh(
+        "set",
+        &format!("/nodes/{node}/maintenance"),
+        &[("maintenance-mode", mode)],
+    )?;
+    Ok(())
+}
+
+pub fn reboot(node: &str) -> Result<()> {
+    pvesh("create", &format!("/nodes/{node}/status"), &[("command", "reboot")])?;
+    Ok(())
+}
+
+pub fn guests() -> Result<Vec<Guest>> {
+    let list = pvesh("get", "/cluster/resources", &[("type", "vm")])?;
+    let list = list.as_array().context("unexpected /cluster/resources format")?;
+    Ok(list
+        .iter()
+        .map(|g| Guest {
+            id: str_field(g, "id").unwrap_or_default(),
+            node: str_field(g, "node").unwrap_or_default(),
+            running: str_field(g, "status").as_deref() == Some("running"),
+            ha_managed: g.get("hastate").is_some_and(|s| !s.is_null()),
+        })
+        .collect())
+}
+
+/// Polls `check` every `interval` until it returns `true` or `timeout` expires.
+/// Returns `Ok(false)` on timeout. Errors from `check` abort immediately.
+pub fn wait_until<F>(timeout: Duration, interval: Duration, mut check: F) -> Result<bool>
+where
+    F: FnMut() -> Result<bool>,
+{
+    let start = Instant::now();
+    loop {
+        if check()? {
             return Ok(true);
         }
-        Ok(false)
-    })?;
-
-    match exitstatus.as_deref() {
-        Some("OK") => Ok(()),
-        Some(s) if s.starts_with("WARNINGS") => {
-            warn!("! Task {} finished with {}", upid, s);
-            Ok(())
+        if start.elapsed() >= timeout {
+            return Ok(false);
         }
-        Some(s) => bail!("task {upid} failed: {s}"),
-        None => bail!("task {upid} ended without exit status"),
+        thread::sleep(interval);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn parses_upid_node() {
-        let upid = "UPID:pve01:0002A1B3:01B2C3D4:6751A2B3:qmigrate:100:root@pam:";
-        assert_eq!(upid_node(upid).unwrap(), "pve01");
-        assert!(upid_node("garbage").is_err());
-        assert!(upid_node("UPID::1").is_err());
+    fn parses_cluster_status() {
+        let data = json!([
+            {"type": "cluster", "name": "lab", "quorate": 1, "nodes": 2},
+            {"type": "node", "name": "pve1", "ip": "10.0.0.1", "online": 1, "local": 1},
+            {"type": "node", "name": "pve2", "ip": "10.0.0.2", "online": 0, "local": 0}
+        ]);
+        let status = parse_cluster_status(data.as_array().unwrap());
+        assert!(status.quorate);
+        assert_eq!(status.nodes.len(), 2);
+        assert!(status.nodes[0].local && status.nodes[0].online);
+        assert!(!status.nodes[1].online);
+        assert_eq!(status.nodes[1].ip.as_deref(), Some("10.0.0.2"));
+    }
+
+    #[test]
+    fn detects_reboot_packages() {
+        assert!(needs_reboot("proxmox-kernel-6.8.12-4-pve-signed"));
+        assert!(needs_reboot("libc6"));
+        assert!(!needs_reboot("pve-manager"));
     }
 }

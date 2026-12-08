@@ -2,15 +2,14 @@
 name = "proxpatch"
 version = "0.1.4"
 edition = "2021"
+description = "Rolling patch automation for Proxmox VE clusters"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-env_logger = "0.11"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-systemd-journal-logger = "2"
+syslog = "7"

@@ -1,61 +1,42 @@
-//! Persistent state that lets ProxPatch finish interrupted work.
-//!
-//! The most important case is the node ProxPatch runs on: it is patched last and
-//! reboots itself. After the reboot, systemd starts ProxPatch again, which reads
-//! this file, disables maintenance mode, unsets Ceph `noout` and migrates guests back.
+//! Persists which node proxpatch put into maintenance mode. This is needed
+//! because the node proxpatch runs on reboots itself, which kills the process;
+//! the next start then finishes the job by disabling maintenance mode again.
 
-use anyhow::{Context, Result};
-use log::warn;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
-use crate::evacuate::Migration;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
+const STATE_DIR: &str = "/var/lib/proxpatch";
+const STATE_FILE: &str = "/var/lib/proxpatch/state.json";
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct State {
-    /// Node currently taken out of service by ProxPatch.
-    pub active: Option<ActiveNode>,
-    /// ProxPatch set the Ceph `noout` flag.
-    pub ceph_noout: bool,
-    /// ProxPatch stopped ProxLB and has to start it again.
-    pub proxlb_stopped: bool,
-    /// Kernel mismatches that persisted after a reboot (node → expected kernel).
-    /// They are not reported as reboot reason again to avoid reboot loops.
-    pub kernel_mismatch_ignored: BTreeMap<String, String>,
+    pub maintenance_node: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActiveNode {
-    pub node: String,
-    /// Uptime before the reboot, used to detect that the node actually rebooted.
-    pub uptime_before: u64,
-    pub maintenance: bool,
-    pub rebooting: bool,
-    /// Non-HA guests ProxPatch moved away from the node.
-    pub evacuated: Vec<Migration>,
+pub fn load() -> Result<Option<State>> {
+    match fs::read_to_string(STATE_FILE) {
+        Ok(content) => Ok(Some(
+            serde_json::from_str(&content).with_context(|| format!("corrupt {STATE_FILE}"))?,
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot read {STATE_FILE}")),
+    }
 }
 
-impl State {
-    pub fn load(path: &str) -> Self {
-        match fs::read_to_string(path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_else(|e| {
-                warn!("✗ Ignoring unreadable state file {}: {}", path, e);
-                State::default()
-            }),
-            Err(_) => State::default(),
-        }
-    }
+pub fn save(node: &str) -> Result<()> {
+    fs::create_dir_all(STATE_DIR).with_context(|| format!("cannot create {STATE_DIR}"))?;
+    let state = State { maintenance_node: node.to_string() };
+    fs::write(STATE_FILE, serde_json::to_string(&state)?)
+        .with_context(|| format!("cannot write {STATE_FILE}"))
+}
 
-    pub fn save(&self, path: &str) -> Result<()> {
-        if let Some(dir) = Path::new(path).parent() {
-            fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-        }
-        let tmp = format!("{path}.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?).with_context(|| format!("failed to write {tmp}"))?;
-        fs::rename(&tmp, path).with_context(|| format!("failed to write {path}"))?;
-        Ok(())
+pub fn clear() -> Result<()> {
+    if Path::new(STATE_FILE).exists() {
+        fs::remove_file(STATE_FILE).with_context(|| format!("cannot remove {STATE_FILE}"))?;
     }
+    Ok(())
 }

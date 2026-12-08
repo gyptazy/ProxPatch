@@ -1,0 +1,7 @@
+# /etc/proxpatch/proxpatch.yaml (optional, all values in seconds)
+
+# How long to sleep before starting the next patch cycle (default: 12h).
+sleep_wait_time: 43200
+
+# How long to wait for HA guests to migrate after enabling maintenance mode (default: 1h).
+migration_wait_time: 3600
