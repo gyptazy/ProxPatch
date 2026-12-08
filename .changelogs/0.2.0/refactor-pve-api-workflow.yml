@@ -12,6 +12,7 @@ changed:
   - Process nodes one after another (update, evacuate, reboot) with the local node last (@gyptazy).
   - Wait for the node to be fully evacuated (HA and non-HA guests, migration tasks) before rebooting (@gyptazy).
   - Load /etc/proxpatch/proxpatch.yaml by default (@gyptazy).
+  - Run dist-upgrade fully unattended (no stdin, no debconf/ucf/needrestart/apt-listchanges prompts, wait for dpkg lock) (@gyptazy).
 removed:
   - Remove jq dependency (@gyptazy).
 fixed:
