@@ -1,0 +1,16 @@
+added:
+  - Add dry-run (-n) and single cycle (-o) CLI options (@gyptazy).
+  - Add Ceph awareness (wait for clean PGs, set noout during reboots) (@gyptazy).
+  - Add state file to finish interrupted work, e.g. after ProxPatch rebooted its own node (@gyptazy).
+  - Add reboot detection for kernel/glibc updates and kernel mismatches (@gyptazy).
+  - Add migrating non-HA guests back after the reboot (@gyptazy).
+changed:
+  - Use the local Proxmox API (pvesh) for all cluster operations; SSH is only used for dist-upgrade and reboot checks (@gyptazy).
+  - Process nodes one after another (update, evacuate, reboot) with the local node last (@gyptazy).
+  - Wait for the node to be fully evacuated (HA and non-HA guests, migration tasks) before rebooting (@gyptazy).
+  - Load /etc/proxpatch/proxpatch.yaml by default (@gyptazy).
+removed:
+  - Remove jq dependency (@gyptazy).
+fixed:
+  - Fix disabling maintenance mode before the rebooted node was back online (@gyptazy).
+  - Fix ExecReload in systemd unit stopping the service (@gyptazy).

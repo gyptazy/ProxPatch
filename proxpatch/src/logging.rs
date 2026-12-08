@@ -1,23 +1,26 @@
 use log::LevelFilter;
-use systemd_journal_logger::JournalLog;
 
-pub fn init(debug: bool) -> Result<(), Box<dyn std::error::Error>> {
-    match JournalLog::new() {
-        Ok(journal) => {
-            if journal.install().is_err() {
-                env_logger::init();
+/// Logs to the systemd journal when running as a service and to stderr when
+/// started interactively.
+pub fn init(debug: bool) {
+    let level = if debug { LevelFilter::Debug } else { LevelFilter::Info };
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::IsTerminal;
+        if !std::io::stderr().is_terminal() {
+            if let Ok(journal) = systemd_journal_logger::JournalLog::new() {
+                if journal.install().is_ok() {
+                    log::set_max_level(level);
+                    return;
+                }
             }
         }
-        Err(_) => {
-            env_logger::init();
-        }
     }
 
-    if debug {
-        log::set_max_level(LevelFilter::Debug);
-    } else {
-        log::set_max_level(LevelFilter::Info);
-    }
-
-    Ok(())
+    env_logger::Builder::new()
+        .filter_level(level)
+        .format_target(false)
+        .parse_default_env()
+        .init();
 }
