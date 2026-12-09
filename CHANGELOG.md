@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
   - Add dry-run (-n) and single cycle (-o) CLI options (@gyptazy).
+  - Add patch now CLI option for immediate security patching (@gyptazy).
   - Add Ceph awareness (wait for clean PGs, set noout during reboots) (@gyptazy).
   - Add state file to finish interrupted work, e.g. after ProxPatch rebooted its own node (@gyptazy).
   - Add reboot detection for kernel/glibc updates and kernel mismatches (@gyptazy).
