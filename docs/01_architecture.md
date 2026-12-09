@@ -1,83 +1,52 @@
 # Architecture
 
-## Flow Chart
-```mermaid
-flowchart TD
+ProxPatch runs as a systemd service on **one** node of a Proxmox VE cluster. All cluster operations go through the Proxmox VE API via the local `pvesh` binary; requests for other nodes are proxied by Proxmox itself. SSH (`root@<node-ip>`) is only used where the API has no equivalent: running `apt-get -y dist-upgrade`.
 
-A[Start ProxPatch Execution]
+ProxPatch requires at least **Proxmox VE 9.3** (9.3.1 or newer) on all cluster nodes.
 
-%% --- Phase 1 ---
-A --> B[Cluster State Assessment]
+## Modules
 
-B --> B1[Query all cluster nodes]
-B1 --> B2[Collect node resource metrics]
-B2 --> B3[Inventory running VMs + memory usage]
-B3 --> B4[Verify cluster quorum]
-B4 --> B5[Select safe patching candidates]
-
-%% --- Phase 2 ---
-B5 --> C[Rolling Patch Execution]
-
-C --> D{More nodes to process?}
-
-D -->|Yes| E[Select next node]
-
-E --> F[Check for updates via SSH]
-F --> G[Apply updates if available]
-G --> H[Check reboot-required flag]
-
-H -->|No reboot needed| I[Mark node healthy]
-I --> D
-
-H -->|Reboot required| J[Evacuate node]
-
-J --> J1[Live-migrate running VMs]
-J1 --> J2[Verify node has no running VMs]
-J2 --> K[Perform controlled reboot]
-
-K --> L[Wait for node to return]
-L --> M[Verify node rejoined cluster]
-M --> N[Confirm node fully operational]
-N --> D
-
-D -->|No nodes left| O[Patch cycle complete]
-
-%% --- Safety ---
-subgraph "Safety Guarantees"
-S1[Maintain cluster quorum]
-S2[No VM downtime via live migration]
-S3[Validate node health before continuing]
-S4[Abort if cluster stability compromised]
-end
-
-B4 --> S1
-J1 --> S2
-M --> S3
-C --> S4
-```
+| Module        | Responsibility                                                                 |
+| ------------- | ------------------------------------------------------------------------------ |
+| `main.rs`     | CLI arguments, main loop and sleeping between cycles                           |
+| `patch.rs`    | The rolling patch workflow, version check, evacuation, reboot and recovery     |
+| `pve.rs`      | `pvesh` wrapper: cluster status, versions, apt, tasks, maintenance, reboot |
+| `ssh.rs`      | `apt-get -y dist-upgrade` on a node via SSH                                     |
+| `state.rs`    | Persists the node in maintenance to finish interrupted work                    |
+| `config.rs`   | Optional YAML configuration                                                    |
+| `logger.rs`   | Logging to syslog and stderr                                                   |
 
 ## Execution Flow
-ProxPatch follows a systematic approach to ensure safe and efficient cluster patching:
 
-1. **Cluster State Assessment**
-    - Queries all nodes in the cluster and gathers current resource metrics
-    - Inventories running VMs and their memory requirements on each node
-    - Verifies cluster quorum and identifies safe patching candidates
+```mermaid
+flowchart TD
+    A([Start cycle]) --> R[Finish unfinished maintenance<br/>from state file]
+    R --> B[API: cluster status<br/>names, IPs, online state]
+    B --> Q{Quorate &<br/>all nodes online?}
+    Q -- No --> X[Abort cycle]
+    Q -- Yes --> V[API: version of every node]
+    V --> VC{All nodes on<br/>PVE 9.3.1 or newer?}
+    VC -- No --> X
+    VC -- Yes --> C{Next node<br/>local node last}
+    C --> D[API: refresh apt index & list updates]
+    D --> E[SSH: apt-get -y dist-upgrade]
+    E --> F{Kernel or glibc<br/>update?}
+    F -- No --> C
+    F -- Yes --> H[API: enable maintenance mode<br/>set Ceph noout via SSH]
+    H --> J[Wait until HA guests are migrated]
+    J --> K[API: reboot node]
+    K --> L[Wait for node to be back online]
+    L --> M[API: disable maintenance mode<br/>unset Ceph noout via SSH]
+    M --> C
+    C -- Done --> Z[Sleep sleep_wait_time]
+    X --> Z
+    Z --> A
+```
 
-2. **Rolling Patch Execution**
-    - Processes nodes sequentially to maintain cluster stability
-    - For each node:
-      - Checks for available security and system updates via SSH
-      - Applies updates if available
-      - Detects if a node reboot is required post-patching
-      - If reboot needed:
-         - Live-migrates all running VMs to other cluster nodes
-         - Performs controlled node reboot
-         - Monitors node recovery and cluster rejoin
-      - Confirms node is fully operational before proceeding to next node
-
-3. **Safety Guarantees**
-    - Maintains cluster quorum throughout the patching cycle
-    - Ensures no workload interruption through pre-reboot VM migration
-    - Validates node health before processing subsequent nodes
-    - Aborts patching if cluster stability is compromised
+## Safety Guarantees
+- Only one node is out of service at any time. A node is only taken down when the cluster is quorate and all members are online.
+- No cluster is patched unless every node runs Proxmox VE 9.3.1 or newer.
+- Nodes are only rebooted when a kernel or glibc update was installed.
+- HA guests are moved by the HA stack through maintenance mode. If they are not migrated within `migration_wait_time`, the node is not rebooted and maintenance mode is disabled again.
+- Any failure aborts the cycle, so no further node is taken down. A node that does not come back online within one hour stays in maintenance mode and a syslog error is logged.
+- The node in maintenance is persisted, so an interrupted run (including ProxPatch rebooting its own node) is completed on the next cycle before anything else happens.

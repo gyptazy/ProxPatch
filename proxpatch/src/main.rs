@@ -1,199 +1,94 @@
-mod calculations;
-mod cli;
-mod cluster;
 mod config;
-mod helpers;
-mod logging;
-mod migrate;
-mod models;
-mod nodes;
+mod logger;
 mod patch;
-mod utils_proxlb;
-mod version;
-mod vms;
+mod pve;
+mod ssh;
+mod state;
+
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
 
 use clap::Parser;
-use cli::Cli;
-use crate::calculations::calculate_migrations;
-use crate::calculations::calculate_migrations_for_node;
-use crate::calculations::apply_plan_to_cluster;
-use crate::config::load_config;
-use crate::cluster::val_cluster_status;
-use crate::helpers::node_ssh_target;
-use crate::helpers::test_pkg_jq;
-use crate::migrate::exec_migrate;
-use crate::models::MigrationPlan;
-use crate::patch::exec_reboot;
-use crate::patch::exec_upgrade;
-use crate::patch::val_reboot;
-use crate::patch::exec_enable_maintenance;
-use crate::patch::exec_disable_maintenance;
-use crate::utils_proxlb::is_package_proxlb_installed;
-use crate::utils_proxlb::set_systemd_proxlb;
-use log::{info, debug, warn, error};
-use models::{NodeWithVms};
-use nodes::get_nodes;
-use nodes::wait_for_node_online;
-use std::collections::HashMap;
-use std::path::Path;
-use std::time::Duration;
-use version::VERSION;
-use vms::get_running_vms;
+use log::{error, info};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+use crate::config::Config;
+
+/// Rolling patch automation for Proxmox VE clusters.
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Cli {
+    /// Path to the YAML configuration file (optional).
+    #[arg(short, long, default_value = config::DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+
+    /// Patch the cluster immediately (single cycle) and exit instead of running as a daemon.
+    #[arg(long, visible_alias = "once")]
+    patch_now: bool,
+
+    /// Only report what would be done; do not upgrade, enter maintenance or reboot.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Enable debug logging.
+    #[arg(short, long)]
+    debug: bool,
+}
+
+fn main() {
     let cli = Cli::parse();
-    logging::init(cli.debug)?;
-    let interval = Duration::from_secs(60 * 60 * 6);
-    let interval_hours = interval.as_secs() / 3600;
+    logger::init(cli.debug);
+
+    let config = match Config::load(&cli.config) {
+        Ok(config) => config,
+        Err(err) => {
+            error!("Failed to load configuration: {err:#}");
+            std::process::exit(1);
+        }
+    };
+    info!(
+        "proxpatch {} started (sleep_wait_time={}s, migration_wait_time={}s, ceph_support={}, ignore_all_nodes_online={}, dry_run={})",
+        env!("CARGO_PKG_VERSION"),
+        config.sleep_wait_time,
+        config.migration_wait_time,
+        config.ceph_support,
+        config.ignore_all_nodes_online,
+        cli.dry_run
+    );
 
     loop {
-        info!("→ Starting scheduled ProxPatch run");
-        if let Err(e) = run_proxpatch(&cli) {
-            error!("Run failed: {}", e);
+        let result = patch::run_cycle(&config, cli.dry_run);
+        match &result {
+            Ok(()) => info!("Patch cycle finished successfully"),
+            Err(err) => error!("Patch cycle aborted: {err:#}"),
         }
 
-        info!("→ Waiting for next update cycle in {:?} hours", interval_hours);
-        std::thread::sleep(interval);
+        if cli.patch_now {
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
+        info!("Sleeping for {} until the next cycle", format_hours(config.sleep_wait_time));
+        thread::sleep(Duration::from_secs(config.sleep_wait_time));
     }
 }
 
-fn run_proxpatch(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    info!("→ Starting ProxPatch v{}... (https://gyptazy.com/proxpatch/)", VERSION);
-    test_pkg_jq();
+/// Formats seconds as hours, e.g. "12 hours" or "1.5 hours".
+fn format_hours(secs: u64) -> String {
+    let hours = secs as f64 / 3600.0;
+    let hours = format!("{hours:.2}");
+    let hours = hours.trim_end_matches('0').trim_end_matches('.');
+    let unit = if hours == "1" { "hour" } else { "hours" };
+    format!("{hours} {unit}")
+}
 
-    debug!("→ Validating for custom config file...");
-    let config = if let Some(path) = cli.config.as_deref() {
-        if Path::new(path).is_file() {
-            debug!("→ Processing custom config file: {}", path);
-            Some(load_config(path)?)
-        } else {
-            warn!("✗ Custom config file '{}' is not present. Processing with defaults.", path);
-            None
-        }
-    } else {
-        debug!("✓ No custom config file specified. Processing with defaults.");
-        None
-    };
+#[cfg(test)]
+mod tests {
+    use super::format_hours;
 
-    debug!("→ Processing user validation...");
-    let user = config.as_ref().map_or_else(
-        || {
-            debug!("✓ Using user: root");
-            "root"
-        },
-        |c| {
-            debug!("✓ Using user from config: {}", c.ssh_user);
-            c.ssh_user.as_str()
-        },
-    );
-
-    debug!("→ Processing ProxLB user config...");
-    let deactivate_proxlb = match config.as_ref() {
-        Some(c) => {
-            debug!("✓ ProxLB is not used or will be ignored.");
-            c.deactivate_proxlb
-        }
-        None => {
-            debug!("✓ ProxLB will be auto-detected and stopped during patching if installed.");
-            false
-        }
-    };
-
-    let excluded_nodes: &[String] = config.as_ref().map(|c| c.excluded_nodes.as_slice()).unwrap_or(&[]);
-    let nodes = get_nodes()?;
-    let mut cluster: HashMap<String, NodeWithVms> = HashMap::new();
-
-    for node in nodes {
-        if excluded_nodes.contains(&node.node) {
-            info!("→ Skipping excluded node: {}", node.node);
-            continue;
-        }
-
-        let node_name = node.node.clone();
-        let vms = get_running_vms(&node_name)?;
-
-        cluster.insert(
-            node_name.clone(),
-            NodeWithVms {
-                resources: node,
-                vms,
-            },
-        );
+    #[test]
+    fn formats_hours() {
+        assert_eq!(format_hours(43200), "12 hours");
+        assert_eq!(format_hours(3600), "1 hour");
+        assert_eq!(format_hours(5400), "1.5 hours");
+        assert_eq!(format_hours(600), "0.17 hours");
     }
-
-    for (node_name, data) in cluster.iter_mut() {
-        let ssh_target = data.resources.ip.as_deref().unwrap_or(node_name);
-        exec_upgrade(user, ssh_target)?;
-        data.resources.reboot_required = val_reboot(user, ssh_target)?;
-    }
-
-    let node_order: Vec<String> = cluster.keys().cloned().collect();
-
-    for node_name in node_order {
-        let reboot_required = cluster
-            .get(&node_name)
-            .map(|d| d.resources.reboot_required)
-            .unwrap_or(false);
-
-        if !reboot_required {
-            continue;
-        }
-
-        let plans = calculate_migrations_for_node(&node_name, &cluster);
-
-        if is_package_proxlb_installed() && !deactivate_proxlb {
-            info!("→ ProxLB detected, stopping before patching…");
-            if is_package_proxlb_installed() {
-                set_systemd_proxlb("stop")?;
-            }
-        }
-
-        for plan in plans {
-            let from_ip = cluster
-                .get(&plan.from)
-                .and_then(|d| d.resources.ip.as_deref())
-                .unwrap_or(&plan.from);
-
-            exec_migrate(user, from_ip, &plan.from, &plan.to, plan.vmid)?;
-            apply_plan_to_cluster(&mut cluster, &plan);
-        }
-
-        if !val_cluster_status()? {
-            error!("Cluster unhealthy after reboot of {}", node_name);
-            return Err(format!("Cluster unhealthy. Not rebooting {}", node_name).into());
-        }
-
-        let ssh_target = cluster.get(&node_name).and_then(|d| d.resources.ip.as_deref()).unwrap_or(&node_name);
-
-        exec_enable_maintenance(user, ssh_target, &node_name)?;
-        std::thread::sleep(std::time::Duration::from_secs(30));
-
-        exec_reboot(user, ssh_target)?;
-        std::thread::sleep(std::time::Duration::from_secs(120));
-
-        exec_disable_maintenance(user, ssh_target, &node_name)?;
-        std::thread::sleep(std::time::Duration::from_secs(30));
-
-        if !wait_for_node_online(&node_name, 30)? {
-            error!("Node {} did not come back online in time", node_name);
-            return Err(format!("Node {} failed to rejoin cluster", node_name).into());
-        }
-
-        if !val_cluster_status()? {
-            error!("Cluster unhealthy after reboot of {}", node_name);
-            return Err(format!("Cluster unhealthy after reboot of {}", node_name).into());
-        }
-
-    }
-
-    if is_package_proxlb_installed() && !deactivate_proxlb {
-        info!("→ ProxLB detected, starting after patching…");
-        if is_package_proxlb_installed() {
-            set_systemd_proxlb("start")?;
-        }
-    }
-
-    info!("✓ All nodes up-to-date. Cluster healthy.");
-    Ok(())
-
 }

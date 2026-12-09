@@ -1,3 +1,17 @@
+proxpatch (0.2.0) stable; urgency=medium
+
+  * Rewrite ProxPatch from scratch to operate on the Proxmox VE API (pvesh).
+  * Install updates via SSH (apt-get dist-upgrade) as the only non-API step.
+  * Reboot nodes only for kernel or glibc updates.
+  * Use native PVE maintenance mode and wait for HA guests to be evacuated.
+  * Mark Ceph OSDs out/in during node maintenance when Ceph is installed.
+  * Require Proxmox VE 9.3.1 or newer on all cluster nodes.
+  * Recover maintenance mode after the local node rebooted itself.
+  * Add --patch-now to run a single patch cycle immediately and --dry-run.
+  * Log to syslog.
+
+ -- Florian Paul Azim Hoberg <gyptazy@gyptazy.com>  Tue, 08 Dec 2026 15:00:00 +0100
+
 proxpatch (0.1.3) stable; urgency=medium
 
   * Allow exclusion of nodes from being patched (@gyptazy). [#14]
