@@ -6,7 +6,7 @@ ProxPatch is designed to work out of the box with minimal setup. In most environ
 
 By default, ProxPatch uses what already exists in a standard Proxmox cluster setup:
 
-- The local `pvesh` binary for all API calls (cluster discovery, versions, package lists, maintenance mode, Ceph OSDs, reboots). No API tokens are required.
+- The local `pvesh` binary for all API calls (cluster discovery, versions, package lists, maintenance mode, reboots). No API tokens are required.
 - The cluster's existing SSH keys and trust relationships to connect to other nodes as **`root`**. SSH is only used to run `apt-get -y dist-upgrade`. Host key checking is disabled for these connections.
 
 If your cluster was created normally and all nodes run Proxmox VE 9.3 or newer, you can run ProxPatch immediately after installing it.
@@ -21,7 +21,7 @@ All keys are optional; times are given in seconds. Omitted keys use the defaults
 sleep_wait_time: 43200
 # How long to wait for HA guests to be migrated after enabling maintenance mode (default: 1 hour).
 migration_wait_time: 3600
-# Mark the Ceph OSDs of a node out/in while it is in maintenance (default: True).
+# Set the Ceph noout flag for a node while it is in maintenance (default: True).
 ceph_support: True
 # Patch the cluster even if some nodes are offline (default: False).
 ignore_all_nodes_online: False
@@ -47,7 +47,7 @@ What happens when it's `True`:
 | 3     | 2      | no                            |
 
 ### Ceph
-On hyper-converged clusters, ProxPatch marks all OSDs of a node as `out` right after enabling maintenance mode and marks them `in` again when maintenance mode is disabled. If Ceph is not installed, this is logged and all Ceph actions are skipped. Set `ceph_support: False` to skip all Ceph OSD handling.
+On hyper-converged clusters, ProxPatch runs `ceph osd set-group noout <node>` via SSH on the node right after enabling maintenance mode, so its OSDs are not marked out and no rebalancing starts during the reboot. When maintenance mode is disabled, `ceph osd unset-group noout <node>` is run again. If Ceph is not configured on the node (no `ceph` binary or no `/etc/pve/ceph.conf`), this is logged and all Ceph actions are skipped. Set `ceph_support: False` to skip all Ceph handling.
 
 ## systemd Unit
 The service is shipped as `/lib/systemd/system/proxpatch.service`:

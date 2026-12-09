@@ -179,7 +179,7 @@ fn patch_node(node: &mut Node, config: &Config, dry_run: bool) -> Result<()> {
     info!("[{name}] Enabling maintenance mode");
     state::save(&name)?;
     pve::set_maintenance(&name, true)?;
-    set_osds(&name, false, config)?;
+    set_noout(&name, true, config)?;
 
     let migration_timeout = Duration::from_secs(config.migration_wait_time);
     if !wait_evacuated(&name, migration_timeout)? {
@@ -254,32 +254,31 @@ fn wait_node_online(node: &str, online: bool, timeout: Duration) -> Result<bool>
     })
 }
 
-/// Disables maintenance mode and marks the node's Ceph OSDs `in` again,
+/// Disables maintenance mode and unsets the Ceph `noout` flag of the node,
 /// retrying while the node's services start up.
 fn disable_maintenance(node: &str, config: &Config) -> Result<()> {
     retry(node, "Disabling maintenance mode", || pve::set_maintenance(node, false))?;
     info!("[{node}] Maintenance mode disabled");
-    retry(node, "Marking Ceph OSDs in", || set_osds(node, true, config))
+    retry(node, "Unsetting Ceph noout flag", || set_noout(node, false, config))
 }
 
-/// Marks all Ceph OSDs of `node` `in` or `out`. Does nothing without Ceph
-/// or when `ceph_support` is disabled.
-fn set_osds(node: &str, mark_in: bool, config: &Config) -> Result<()> {
+/// Sets or unsets the Ceph `noout` flag for the OSDs of `node` via
+/// `ceph osd set-group/unset-group noout <node>` over SSH. Does nothing
+/// without Ceph or when `ceph_support` is disabled.
+fn set_noout(node: &str, enable: bool, config: &Config) -> Result<()> {
     if !config.ceph_support {
         return Ok(());
     }
-    let action = if mark_in { "in" } else { "out" };
-    let Some(osds) = pve::ceph_osds(node)? else {
-        info!("[{node}] Ceph is not installed, skipping OSD handling");
-        return Ok(());
-    };
-    if osds.is_empty() {
-        warn!("[{node}] No Ceph OSDs found below CRUSH host {node}, skipping OSD handling");
-        return Ok(());
-    }
-    for id in osds {
-        info!("[{node}] Marking Ceph OSD {id} {action}");
-        pve::ceph_osd_set(node, id, mark_in)?;
+    let ip = pve::cluster_status()?
+        .nodes
+        .into_iter()
+        .find(|n| n.name == node)
+        .and_then(|n| n.ip)
+        .with_context(|| format!("node {node} has no IP address in /cluster/status"))?;
+    let action = if enable { "Setting" } else { "Unsetting" };
+    info!("[{node}] {action} Ceph noout flag for host {node}");
+    if !ssh::ceph_noout(&ip, node, enable)? {
+        info!("[{node}] Ceph is not configured, skipping noout handling");
     }
     Ok(())
 }

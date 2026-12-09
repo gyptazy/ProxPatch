@@ -10,7 +10,7 @@ ProxPatch requires at least **Proxmox VE 9.3** (9.3.1 or newer) on all cluster n
 | ------------- | ------------------------------------------------------------------------------ |
 | `main.rs`     | CLI arguments, main loop and sleeping between cycles                           |
 | `patch.rs`    | The rolling patch workflow, version check, evacuation, reboot and recovery     |
-| `pve.rs`      | `pvesh` wrapper: cluster status, versions, apt, tasks, maintenance, Ceph, reboot |
+| `pve.rs`      | `pvesh` wrapper: cluster status, versions, apt, tasks, maintenance, reboot |
 | `ssh.rs`      | `apt-get -y dist-upgrade` on a node via SSH                                     |
 | `state.rs`    | Persists the node in maintenance to finish interrupted work                    |
 | `config.rs`   | Optional YAML configuration                                                    |
@@ -32,11 +32,11 @@ flowchart TD
     D --> E[SSH: apt-get -y dist-upgrade]
     E --> F{Kernel or glibc<br/>update?}
     F -- No --> C
-    F -- Yes --> H[API: enable maintenance mode<br/>mark Ceph OSDs out]
+    F -- Yes --> H[API: enable maintenance mode<br/>set Ceph noout via SSH]
     H --> J[Wait until HA guests are migrated]
     J --> K[API: reboot node]
     K --> L[Wait for node to be back online]
-    L --> M[API: disable maintenance mode<br/>mark Ceph OSDs in]
+    L --> M[API: disable maintenance mode<br/>unset Ceph noout via SSH]
     M --> C
     C -- Done --> Z[Sleep sleep_wait_time]
     X --> Z

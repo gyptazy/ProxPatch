@@ -15,7 +15,7 @@ pub struct Config {
     pub sleep_wait_time: u64,
     /// Seconds to wait for HA guests to be migrated away after enabling maintenance mode.
     pub migration_wait_time: u64,
-    /// Mark the Ceph OSDs of a node out/in during its maintenance.
+    /// Set the Ceph `noout` flag for a node during its maintenance.
     pub ceph_support: bool,
     /// Patch the cluster even if some nodes are offline (offline nodes are skipped).
     pub ignore_all_nodes_online: bool,

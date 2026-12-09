@@ -152,11 +152,11 @@ Nodes are then processed one after another. The node ProxPatch runs on always go
 3. **Reboot required?** – A reboot is required when a kernel (`proxmox-kernel-*`, `pve-kernel-*`, `linux-image-*`, `proxmox-default-kernel`) or glibc (`libc6`, `libc-bin`) update is pending.
 4. **Upgrade** – `apt-get -y dist-upgrade` via `ssh root@<node-ip>` (non-interactive, keeping existing config files). ProxPatch waits until the upgrade has finished.
 5. **Maintenance mode** – only if a reboot is required: `pvesh set /nodes/{node}/maintenance --maintenance-mode enable`. The HA stack moves all HA-managed guests away.
-6. **Ceph OSDs** – all OSDs of the node (`pvesh get /nodes/{node}/ceph/osd`) are marked out via `pvesh create /nodes/{node}/ceph/osd/{id}/out`. Without Ceph, or with `ceph_support: False` in the config, this step is skipped.
+6. **Ceph noout** – `ceph osd set-group noout {node}` is run via SSH on the node, so its OSDs are not marked out during the reboot. Without Ceph, or with `ceph_support: False` in the config, this step is skipped.
 7. **Evacuate** – ProxPatch waits until no running HA guest is left on the node, for at most `migration_wait_time` (default: 1 hour). Running guests that are not HA-managed are **not** migrated; they are listed as a warning and will be affected by the reboot.
 8. **Reboot** – `pvesh create /nodes/{node}/status --command reboot`.
 9. **Wait** – until the node went offline and is back online in `/cluster/status`, for at most one hour.
-10. **Back into service** – `pvesh set /nodes/{node}/maintenance --maintenance-mode disable` and all OSDs are marked in again via `pvesh create /nodes/{node}/ceph/osd/{id}/in`.
+10. **Back into service** – `pvesh set /nodes/{node}/maintenance --maintenance-mode disable` and the noout flag is removed again via `ceph osd unset-group noout {node}` over SSH.
 
 After all nodes are done, ProxPatch sleeps for `sleep_wait_time` (default: 12 hours) and starts the next cycle.
 
@@ -164,16 +164,16 @@ After all nodes are done, ProxPatch sleeps for `sleep_wait_time` (default: 12 ho
 
 * Only one node is taken out of service at a time, and only while the cluster is quorate and all nodes are online.
 * Any failure aborts the whole cycle, so no further node is touched. The next attempt happens after `sleep_wait_time`.
-* If HA guests are not migrated within `migration_wait_time`, the node is **not** rebooted: maintenance mode is disabled and the OSDs are marked in again.
+* If HA guests are not migrated within `migration_wait_time`, the node is **not** rebooted: maintenance mode is disabled and the Ceph noout flag is unset again.
 * If a node does not come back online within one hour, a syslog error is logged and the node stays in maintenance mode for manual inspection.
-* The node in maintenance is stored in `/var/lib/proxpatch/state.json`. When ProxPatch reboots its own node, or is interrupted otherwise, the next cycle first disables maintenance mode and marks the OSDs in again before anything else happens.
+* The node in maintenance is stored in `/var/lib/proxpatch/state.json`. When ProxPatch reboots its own node, or is interrupted otherwise, the next cycle first disables maintenance mode and unsets the Ceph noout flag before anything else happens.
 
 ### Flow Diagram
 
 ```mermaid
 flowchart TD
     A([Start cycle]) --> R{Unfinished maintenance<br/>in state file?}
-    R -- Yes --> R1[Wait for node online,<br/>disable maintenance, OSDs in]
+    R -- Yes --> R1[Wait for node online,<br/>disable maintenance, unset noout]
     R1 --> B
     R -- No --> B[API: cluster status<br/>names, IPs, online state]
     B --> Q{Quorate &<br/>all nodes online?}
@@ -189,13 +189,13 @@ flowchart TD
     U -- Yes --> E[SSH root@IP:<br/>apt-get -y dist-upgrade]
     E --> F{Kernel or glibc<br/>update?}
     F -- No --> C
-    F -- Yes --> H[API: enable maintenance mode<br/>API: mark Ceph OSDs out]
+    F -- Yes --> H[API: enable maintenance mode<br/>SSH: set Ceph noout]
     H --> J{HA guests migrated within<br/>migration_wait_time?}
-    J -- No --> RB[Disable maintenance<br/>mark OSDs in] --> ABORT
+    J -- No --> RB[Disable maintenance<br/>unset noout] --> ABORT
     J -- Yes --> K[API: reboot node]
     K --> L{Node back online<br/>within 1 hour?}
     L -- No --> ABORT2[Syslog error, abort cycle<br/>node stays in maintenance]
-    L -- Yes --> M[API: disable maintenance mode<br/>API: mark Ceph OSDs in]
+    L -- Yes --> M[API: disable maintenance mode<br/>SSH: unset Ceph noout]
     M --> C
 
     C -- All nodes done --> Z[Sleep sleep_wait_time<br/>default 12 hours]

@@ -1,5 +1,6 @@
-//! The only operation that is not available through the PVE API: running the
-//! actual package upgrade. It is executed as root via SSH on the target node.
+//! Operations that are not available through the PVE API: running the actual
+//! package upgrade and setting Ceph flags. They are executed as root via SSH on
+//! the target node.
 
 use std::process::{Command, Stdio};
 
@@ -20,8 +21,29 @@ const DIST_UPGRADE: &str = "DEBIAN_FRONTEND=noninteractive \
     -o DPkg::Lock::Timeout=600 \
     dist-upgrade </dev/null";
 
+/// Printed instead of running the Ceph command when Ceph is not set up on the node.
+const NO_CEPH: &str = "proxpatch: ceph not configured";
+
+/// Sets (`enable`) or unsets the Ceph `noout` flag for the CRUSH host `node`.
+/// Returns `false` without doing anything if Ceph is not set up on the node.
+pub fn ceph_noout(ip: &str, node: &str, enable: bool) -> Result<bool> {
+    let action = if enable { "set-group" } else { "unset-group" };
+    let script = format!(
+        "if ! command -v ceph >/dev/null 2>&1 || ! test -e /etc/pve/ceph.conf; then \
+         echo '{NO_CEPH}'; exit 0; fi; ceph osd {action} noout {node}"
+    );
+    let stdout = run(ip, &format!("ceph osd {action}"), &script)?;
+    Ok(!stdout.contains(NO_CEPH))
+}
+
 /// Runs `apt-get -y dist-upgrade` on `ip` and blocks until it has finished.
 pub fn dist_upgrade(ip: &str) -> Result<()> {
+    run(ip, "dist-upgrade", DIST_UPGRADE).map(drop)
+}
+
+/// Runs `command` as root on `ip`, logging and returning its output; fails on a
+/// non-zero exit. `what` names the command in error messages.
+fn run(ip: &str, what: &str, command: &str) -> Result<String> {
     let output = Command::new("ssh")
         .args([
             "-n",
@@ -39,21 +61,22 @@ pub fn dist_upgrade(ip: &str) -> Result<()> {
             "-o",
             "ServerAliveInterval=30",
             &format!("root@{ip}"),
-            DIST_UPGRADE,
+            command,
         ])
         .stdin(Stdio::null())
         .output()
         .context("failed to execute ssh")?;
 
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    for line in stdout.lines() {
         debug!("[{ip}] {line}");
     }
     if !output.status.success() {
         bail!(
-            "dist-upgrade on {ip} failed ({}): {}",
+            "{what} on {ip} failed ({}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    Ok(())
+    Ok(stdout)
 }
